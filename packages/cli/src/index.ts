@@ -514,9 +514,9 @@ Options:
   -h, --help           Show this help
 
 Error reference:
-  Contract errors are documented at:
-  https://github.com/KeyLease-Security/keylease-gateway#contract-reference
-  See the "Contract failures" section for error codes and meanings.
+  Contract error codes (Error(n)), their causes and fixes:
+  https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md
+
 Configuration:
   .keyleaserc.json in the working directory may set network, rpc, contract and
   defaultService. Precedence: flag > KEYLEASE_* environment > file > default.
