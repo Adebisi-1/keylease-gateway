@@ -7,6 +7,7 @@ import {
 } from '../token.js';
 import { renderError } from '../error-renderer.js';
 import type { CliIo } from '../index.js';
+import type { Logger } from '../logger.js';
 import { redactToken } from '../errors.js';
 import type { NetworkArgs } from './lease.js';
 
@@ -27,6 +28,8 @@ export interface StatusDeps {
   now?: () => number;
   networkName?: string | undefined;
   contractId?: string | undefined;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
 interface CheckResult {
@@ -43,12 +46,12 @@ interface TokenChainChecks {
   lease_id_match?: CheckResult;
 }
 
-function defaultCreateClient(args: StatusArgs): Pick<SorobanClient, 'getLeaseState'> {
+function defaultCreateClient(args: StatusArgs, logger?: Logger): Pick<SorobanClient, 'getLeaseState'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  });
+  }, undefined, { logger });
 }
 
 function renderTokenChecks(
@@ -160,7 +163,7 @@ async function checkTokenOnChain(
   } else {
     try {
       const provider =
-        deps.leaseStateProvider ?? deps.createClient?.(args) ?? defaultCreateClient(args);
+        deps.leaseStateProvider ?? deps.createClient?.(args) ?? defaultCreateClient(args, deps.logger);
       lease = await provider.getLeaseState(payload.lease_id);
       const active =
         lease.leaseId === payload.lease_id &&
@@ -261,7 +264,7 @@ export async function statusCommand(
     return 2;
   }
 
-  const createClient = deps.createClient ?? defaultCreateClient;
+  const createClient = deps.createClient ?? ((a: StatusArgs) => defaultCreateClient(a, deps.logger));
   const state = await createClient(args).getLeaseState(args.lease);
   
   // Resolve network name and truncated contract id

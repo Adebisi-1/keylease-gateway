@@ -1,4 +1,4 @@
-import { BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { Account, BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
@@ -584,5 +584,130 @@ describe('SorobanClient.listServices', () => {
     });
     const services = await client.listServices(0, 10);
     expect(services).toEqual(['service-a', 'service-b']);
+  });
+});
+
+describe('verbose logging', () => {
+  const CONTRACT = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
+
+  function recordingLogger(): { logger: { debug(message: string): void }; lines: string[] } {
+    const lines: string[] = [];
+    return { lines, logger: { debug: (message: string) => lines.push(message) } };
+  }
+
+  it('logs simulated method names and durations', async () => {
+    const { logger, lines } = recordingLogger();
+    const server = {
+      simulateTransaction: async () => ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 1,
+        events: [],
+        result: { retval: encodeLeaseState(LEASE) },
+      }),
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: CONTRACT,
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      logger,
+    });
+
+    await client.getLeaseState('7');
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^rpc simulateTransaction\(get_lease\) ok in \d+ms$/);
+  });
+
+  it('logs each submission step and polling attempt without the signer secret', async () => {
+    const { logger, lines } = recordingLogger();
+    let polls = 0;
+    const server = {
+      getAccount: async (id: string) => new Account(id, '1'),
+      prepareTransaction: async (tx: Transaction) => tx,
+      sendTransaction: async () => ({ status: 'PENDING', hash: 'abc123' }),
+      getTransaction: async () => {
+        polls += 1;
+        return polls < 2
+          ? { status: 'NOT_FOUND' }
+          : { status: 'SUCCESS', returnValue: encodeLeaseState(LEASE) };
+      },
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: CONTRACT,
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      txPollAttempts: 5,
+      sleep: () => Promise.resolve(),
+      logger,
+    });
+
+    await client.settle('7', consumer);
+
+    expect(lines[0]).toMatch(/^rpc getAccount\(settle\) ok in \d+ms$/);
+    expect(lines[1]).toMatch(/^rpc prepareTransaction\(settle\) ok in \d+ms$/);
+    expect(lines[2]).toMatch(/^rpc sendTransaction\(settle\) ok in \d+ms$/);
+    expect(lines[3]).toBe('rpc sendTransaction(settle) status=PENDING hash=abc123');
+    expect(lines[4]).toMatch(/^rpc getTransaction attempt 1\/5 status=NOT_FOUND in \d+ms$/);
+    expect(lines[5]).toMatch(/^rpc getTransaction attempt 2\/5 status=SUCCESS in \d+ms$/);
+    expect(lines.join('\n')).not.toContain(consumer.secret());
+  });
+
+  it('logs failed requests with their duration and rethrows', async () => {
+    const { logger, lines } = recordingLogger();
+    const server = {
+      getAccount: async () => {
+        throw new Error('account not found');
+      },
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: CONTRACT,
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      logger,
+    });
+
+    await expect(client.settle('7', consumer)).rejects.toThrow('account not found');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^rpc getAccount\(settle\) failed in \d+ms$/);
+  });
+
+  it('logs the resolved network with the RPC URL reduced to its origin', () => {
+    const { logger, lines } = recordingLogger();
+    SorobanClient.fromEnv(
+      {
+        KEYLEASE_NETWORK: 'testnet',
+        KEYLEASE_RPC_URL: 'https://user:pass@rpc.example.com/v1/SECRET-API-KEY?key=abc',
+        KEYLEASE_CONTRACT_ID: CONTRACT,
+      },
+      () => ({}) as SorobanRpc,
+      { logger },
+    );
+
+    expect(lines).toEqual([
+      `soroban: network=testnet rpc=https://rpc.example.com contract=${CONTRACT}`,
+    ]);
+  });
+
+  it('stays silent without a logger', async () => {
+    const debug = vi.spyOn(console, 'error');
+    const server = {
+      simulateTransaction: async () => ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 1,
+        events: [],
+        result: { retval: encodeLeaseState(LEASE) },
+      }),
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: CONTRACT,
+      networkPassphrase: 'Test SDF Network ; September 2015',
+    });
+
+    await client.getLeaseState('7');
+    expect(debug).not.toHaveBeenCalled();
+    debug.mockRestore();
   });
 });

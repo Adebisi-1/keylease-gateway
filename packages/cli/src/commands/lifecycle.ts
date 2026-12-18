@@ -13,6 +13,7 @@ import type { Keypair } from '@stellar/stellar-sdk';
 import { ContractCallError, SorobanClient, type LeaseState } from '../client/soroban.js';
 import { parseConsumerSecret, type TransactionArgs } from './lease.js';
 import type { CliIo } from '../index.js';
+import type { Logger } from '../logger.js';
 import { CliError } from '../errors.js';
 
 export interface SettleArgs extends TransactionArgs {
@@ -43,19 +44,23 @@ export interface ReleaseArgs extends NetworkArgs {
 export interface SettleDeps {
   createClient?: (args: SettleArgs) => Pick<SorobanClient, 'settle'>;
   readSecretFromStdin?: () => Promise<string>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
 export interface RevokeDeps {
   createClient?: (args: RevokeArgs) => Pick<SorobanClient, 'revoke'>;
   readSecretFromStdin?: () => Promise<string>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
-function defaultClient(args: TransactionArgs): SorobanClient {
+function defaultClient(args: TransactionArgs, logger?: Logger): SorobanClient {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  }, undefined, { fee: args.fee, timeout: args.timeout });
+  }, undefined, { fee: args.fee, timeout: args.timeout, logger });
 }
 
 export function renderLeaseOutcome(
@@ -175,7 +180,7 @@ export async function settleCommand(
 ): Promise<number> {
   const leaseIds = normalizeLeaseIds(args.lease);
   const signer = parseConsumerSecret(args.secret);
-  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args, deps.logger);
   return runLifecycleBatch('settled', args, leaseIds, signer, io, (leaseId, signer) =>
     client.settle(leaseId, signer),
   );
@@ -189,7 +194,7 @@ export async function revokeCommand(
 ): Promise<number> {
   const leaseIds = normalizeLeaseIds(args.lease);
   const signer = parseConsumerSecret(args.secret);
-  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args, deps.logger);
   return runLifecycleBatch('revoked', args, leaseIds, signer, io, (leaseId, signer) =>
     client.revoke(leaseId, signer),
   );

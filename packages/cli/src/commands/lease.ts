@@ -6,6 +6,7 @@ import { mintSessionToken } from '../token.js';
 import { SorobanClient, type CreateLeaseResult } from '../client/soroban.js';
 import { CliError } from '../errors.js';
 import type { CliIo } from '../index.js';
+import type { Logger } from '../logger.js';
 
 /**
  * Where acquired leases are remembered so `keylease env` can find them.
@@ -187,6 +188,8 @@ export interface AcquireDeps {
   store?: SessionStore;
   now?: () => number;
   readSecretFromStdin?: () => Promise<string>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
 export interface EnvDeps {
@@ -198,6 +201,8 @@ export interface EnvDeps {
 
 export interface QuoteDeps {
   createClient?: (args: QuoteArgs) => Pick<SorobanClient, 'quote'>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
 function isLeaseSession(value: unknown): value is LeaseSession {
@@ -477,12 +482,12 @@ export function parseConsumerSecret(secret: string): Keypair {
 function defaultCreateClient(
   args: AcquireArgs,
 ): Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'> {
-function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
+function defaultCreateClient(args: AcquireArgs, logger?: Logger): Pick<SorobanClient, 'createLease' | 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  }, undefined, { fee: args.fee, timeout: args.timeout });
+  }, undefined, { fee: args.fee, timeout: args.timeout, logger });
 }
 
 function renderAcquireOutput(session: LeaseSession, io: CliIo, json: boolean): void {
@@ -580,7 +585,7 @@ export async function acquireCommand(
   io: CliIo,
   deps: AcquireDeps = {},
 ): Promise<number> {
-  const createClient = deps.createClient ?? defaultCreateClient;
+  const createClient = deps.createClient ?? ((a: AcquireArgs) => defaultCreateClient(a, deps.logger));
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
   const client = createClient(args);
@@ -873,12 +878,12 @@ export function formatTokenAmount(smallestUnits: number): string {
   return `${rendered === '' ? '0' : rendered} XLM`;
 }
 
-function defaultQuoteClient(args: QuoteArgs): Pick<SorobanClient, 'quote'> {
+function defaultQuoteClient(args: QuoteArgs, logger?: Logger): Pick<SorobanClient, 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  });
+  }, undefined, { logger });
 }
 
 /**
@@ -892,7 +897,7 @@ export async function quoteCommand(
   io: CliIo,
   deps: QuoteDeps = {},
 ): Promise<number> {
-  const createClient = deps.createClient ?? defaultQuoteClient;
+  const createClient = deps.createClient ?? ((a: QuoteArgs) => defaultQuoteClient(a, deps.logger));
   const price = await createClient(args).quote(args.service, args.calls);
 
   if (args.json) {

@@ -43,6 +43,7 @@ import {
 } from './config.js';
 import { CliError, redactToken } from './errors.js';
 import { renderError } from './error-renderer.js';
+import { createDebugLogger, elapsedMs, noopLogger, redactUrl, type Logger } from './logger.js';
 
 export { CliError, redactToken } from './errors.js';
 
@@ -98,6 +99,8 @@ export interface RunDeps {
   environment?: Record<string, string | undefined>;
   /** Pre-loaded `.keyleaserc.json` contents, skipping disk reads. */
   config?: KeyleaseConfigFile;
+  /** Sink for `--verbose` debug lines (default: stderr). Unused without `--verbose`. */
+  logger?: Logger;
 }
 
 const OPTION_SPEC = {
@@ -118,6 +121,7 @@ const OPTION_SPEC = {
   json: { type: 'boolean' },
   'check-chain': { type: 'boolean' },
   prune: { type: 'boolean' },
+  verbose: { type: 'boolean' },
   unset: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -519,6 +523,7 @@ Options:
   --prune              Remove expired sessions (for "sessions")
   --json               Machine-readable JSON output
   --quiet              Suppress human-readable success output (errors still go to stderr)
+  --verbose            Print debug diagnostics (network, RPC calls, polling) to stderr
   -h, --help           Show this help
 
 Error reference:
@@ -588,10 +593,17 @@ function hasJsonFlag(argv: string[]): boolean {
 
 /** Parses and dispatches a CLI invocation, returning a process exit code. */
 export async function run(
-  argv: string[],
+  rawArgv: string[],
   baseIo: CliIo = consoleIo,
   deps: RunDeps = {},
 ): Promise<number> {
+  // --verbose is global: accepted anywhere, even before the command name.
+  const verbose = rawArgv.includes('--verbose');
+  const argv = rawArgv.filter((arg) => arg !== '--verbose');
+  // Debug lines go to stderr only, so stdout (including --json) is unchanged.
+  const logger: Logger = verbose
+    ? (deps.logger ?? createDebugLogger((line) => baseIo.err(line)))
+    : noopLogger;
   const json = hasJsonFlag(argv);
 
   let invocation: Invocation;
@@ -616,6 +628,15 @@ export async function run(
     throw error;
   }
 
+  logger.debug(`command=${invocation.command}`);
+  if ('args' in invocation && 'network' in invocation.args) {
+    const { network, rpc, contract } = invocation.args;
+    logger.debug(
+      `config: network=${network ?? 'testnet'} rpc=${rpc === undefined ? '<network default>' : redactUrl(rpc)} contract=${contract ?? '<unset>'}`,
+    );
+  }
+  const started = performance.now();
+
   try {
     switch (invocation.command) {
       case 'help':
@@ -625,17 +646,17 @@ export async function run(
         io.out(`${CLI_NAME} ${CLI_VERSION}`);
         return 0;
       case 'acquire':
-        return await acquireCommand(invocation.args, io, deps.acquire);
+        return await acquireCommand(invocation.args, io, { logger, ...deps.acquire });
       case 'quote':
-        return await quoteCommand(invocation.args, io, deps.quote);
+        return await quoteCommand(invocation.args, io, { logger, ...deps.quote });
       case 'env':
         return await envCommand(invocation.args, io, deps.env);
       case 'status':
-        return await statusCommand(invocation.args, io, deps.status);
+        return await statusCommand(invocation.args, io, { logger, ...deps.status });
       case 'settle':
-        return await settleCommand(invocation.args, io, deps.settle);
+        return await settleCommand(invocation.args, io, { logger, ...deps.settle });
       case 'revoke':
-        return await revokeCommand(invocation.args, io, deps.revoke);
+        return await revokeCommand(invocation.args, io, { logger, ...deps.revoke });
       case 'use-call':
         return await useCallCommand(invocation.args, io, deps['use-call']);
       case 'sessions':
@@ -650,6 +671,8 @@ export async function run(
     }
     renderError(error, io, json);
     return 1;
+  } finally {
+    logger.debug(`${invocation.command} finished in ${elapsedMs(started)}ms`);
   }
 }
 

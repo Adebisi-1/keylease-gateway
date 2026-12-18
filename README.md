@@ -357,6 +357,13 @@ Common flags: `--network testnet|mainnet|local`, `--rpc <url>`,
 `--contract <id>`, `--json` (machine-readable output), `--dry-run`
 (`acquire` only).
 
+`--verbose` (global, accepted before or after the command) prints `debug:`
+lines to **stderr**: the resolved network, RPC URL origin and contract, each
+RPC method with its duration, and every transaction-polling attempt. stdout is
+unchanged, so `--json` output stays parseable. Secret seeds are never logged,
+session tokens are redacted, and RPC URLs are reduced to their origin so API
+keys in the path or query string are not printed.
+
 #### Error responses with `--json`
 
 When `--json` is set, errors are emitted to stderr as machine-readable JSON

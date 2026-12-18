@@ -25,6 +25,7 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--prune': 'remove expired sessions',
   '--unset': 'remove KeyLease session keys from the env file',
   '--json': 'machine-readable JSON output',
+  '--verbose': 'print debug diagnostics to stderr',
   '--help': 'show help',
   '--version': 'show the CLI version',
 };
@@ -49,7 +50,7 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json'] as const;
+const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--verbose'] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
