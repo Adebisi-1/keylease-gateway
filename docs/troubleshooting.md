@@ -141,6 +141,10 @@ signature failures on `require_auth` are **not** `Error(Contract, #14)`.
 | 13 | `InvalidAmount` | `quote`, `create_lease`, `extend_lease` | `price_per_call × calls` overflowed or produced an invalid amount; reduce the call count. For `extend_lease` this is the `extra_calls × price_per_call` top-up |
 | 14 | `Unauthorized` | `accept_admin` (no pending proposal), `set_service_active` (provider mismatch) | Use the correct account/role; a missing signature is a host auth error, not this code |
 | 15 | `InvalidConsumer` | `create_lease` | Consumer cannot be the contract's own address; pass a real Stellar account as `consumer` |
+| 16 | `BatchTooLarge` | `settle_many` | Pass at most 50 lease ids per call; split the batch |
+| 17 | `InvalidService` | `register_service` | Service ids are 1 to 64 bytes of letters, digits, `.`, `_` and `-`; rename the service |
+| 18 | `SameAdminAndGateway` | `init`, `set_gateway` | The gateway must be a different account from the admin; pass the proxy's gateway key |
+| 19 | `Paused` | `create_lease` | The operator paused new leases; existing leases still work. Wait for `set_paused(false)` |
 
 The CLI's `mapContractError` currently maps codes 1–14; code 15 comes from the
 contract source and will be shown by the CLI as an unknown contract error until

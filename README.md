@@ -855,7 +855,10 @@ appended, so the table below is stable across additive releases:
 | 9 | `AlreadySettled` | Escrow already paid out; also rejects `extend_lease` |
 | 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation; `extend_lease` uses 10 when both extension arguments are zero or `calls_limit` would overflow, 11 when expiry would overflow and 13 when the top-up price would overflow |
 | 15 | `InvalidConsumer` | `create_lease` consumer is the contract's own address |
-| 16 | `SameAdminAndGateway` | `init` rejects identical admin and gateway addresses |
+| 16 | `BatchTooLarge` | `settle_many` got more than `MAX_SETTLE_BATCH` (50) ids |
+| 17 | `InvalidService` | Service id is empty, over 64 bytes or has a byte outside `[A-Za-z0-9._-]` |
+| 18 | `SameAdminAndGateway` | `init` or `set_gateway` was given the admin's address as gateway |
+| 19 | `Paused` | `create_lease` while the admin has paused new leases |
 
 `extend_lease` reuses the existing typed errors rather than adding a variant:
 code 5 for an unknown lease, 6 for an inactive lease, 7 for an expired lease and
