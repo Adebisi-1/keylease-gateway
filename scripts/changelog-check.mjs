@@ -125,7 +125,7 @@ function isMeaningfulEntryLine(content) {
   const trimmed = content.trim();
   if (trimmed.length === 0) return false;
   if (trimmed.startsWith('#')) return false;
-  if (/^<!--.*-->$/.test(trimmed)) return false;
+  if (trimmed.startsWith('<!--') || trimmed.endsWith('-->')) return false;
   return true;
 }
 

@@ -100,7 +100,7 @@ describe('changelog-check', () => {
     expect(result.reason).toContain(SKIP_CHANGELOG_LABEL);
   });
 
-  it('fails when only a bare subsection heading or blank line is added under Unreleased', () => {
+  it('fails when only a bare subsection heading, comment, or blank line is added under Unreleased', () => {
     const result = checkChangelog({
       labels: ['enhancement'],
       changedFiles: ['packages/cli/src/token.ts'],
@@ -110,6 +110,15 @@ describe('changelog-check', () => {
 
     expect(result.ok).toBe(false);
     expect(result.status).toBe('failed');
+
+    const commentOnly = checkChangelog({
+      labels: ['enhancement'],
+      changedFiles: ['packages/cli/src/token.ts'],
+      changelogContent: BASE_CHANGELOG,
+      changelogDiff: `diff --git a/CHANGELOG.md b/CHANGELOG.md\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -8,0 +9,1 @@\n+<!-- placeholder comment -->\n`,
+    });
+    expect(commentOnly.ok).toBe(false);
+    expect(commentOnly.status).toBe('failed');
   });
 
   it('passes when the PR carries the skip-changelog label', () => {
