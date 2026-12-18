@@ -113,7 +113,7 @@ When running from a source checkout, replace `keylease` with
 
   ```bash
   # UNVERIFIED — example HTTP request against your proxy URL
-  curl -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" https://proxy.example.com/v1/weather
+  curl -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" https://<proxy-host>/v1/weather
   ```
 
   Read `x-keylease-calls-remaining` on responses to track remaining quota.
