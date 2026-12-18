@@ -119,6 +119,9 @@ keylease-core.<method> failed with Error(Contract, #n): <summary>
 Next step: <next step>
 ```
 
+For every code's CLI message and which errors the CLI checks locally, see the
+[contract error code reference](./contract-errors.md).
+
 The table below is cross-checked against
 [`contracts/keylease-core/src/lib.rs`](../contracts/keylease-core/src/lib.rs).
 "Raised by" lists the entry points that can produce the variant; host-level

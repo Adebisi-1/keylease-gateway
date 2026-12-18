@@ -62,8 +62,15 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Build
-        run: pnpm build
+      # One step per package, so a failure names the package and each
+      # tsconfig is compiled on its own. The CLI goes first: the proxy
+      # type-checks against the CLI's emitted .d.ts files. --fail-if-no-match
+      # keeps a renamed package from turning its build into a silent no-op.
+      - name: Build @keylease/cli
+        run: pnpm --filter @keylease/cli --fail-if-no-match build
+
+      - name: Build @keylease/proxy
+        run: pnpm --filter @keylease/proxy --fail-if-no-match build
 
       # Exercises the built artifact, not the source modules: the proxy must
       # start with a minimal environment, reject a protected request with
