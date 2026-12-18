@@ -53,6 +53,9 @@ pub const MAX_SERVICE_LEN: u32 = 64;
 pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
 /// Most calls one lease can buy (matches the CLI's `MAX_CALLS`).
 pub const MAX_CALLS: u32 = 1_000_000;
+/// Shortest lease, in seconds. A shorter lease could expire between
+/// `create_lease` and the first proxied request.
+pub const MIN_LEASE_DURATION: u64 = 60;
 /// Longest lease: one year in seconds.
 pub const MAX_LEASE_DURATION: u64 = 31_536_000;
 /// Highest `price_per_call` `register_service` accepts: 10^12 token units
@@ -590,7 +593,9 @@ impl KeyleaseCore {
     }
 
     /// Prepays a lease: transfers `calls * price_per_call` from `consumer`
-    /// into escrow and returns the new lease id.
+    /// into escrow and returns the new lease id. `duration` is in seconds,
+    /// from `MIN_LEASE_DURATION` (60) to `MAX_LEASE_DURATION` (one year);
+    /// anything else fails with `InvalidDuration` before tokens move.
     ///
     /// The consumer may not be this contract: escrow would move from the
     /// contract to itself and the refund could never reach a real account
@@ -611,7 +616,7 @@ impl KeyleaseCore {
         if calls == 0 || calls > MAX_CALLS {
             return Err(Error::InvalidCalls);
         }
-        if duration == 0 || duration > MAX_LEASE_DURATION {
+        if !(MIN_LEASE_DURATION..=MAX_LEASE_DURATION).contains(&duration) {
             return Err(Error::InvalidDuration);
         }
         let expires_at = env

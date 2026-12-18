@@ -53,6 +53,9 @@ packages and workspace remain at `0.1.0`.
 - `register_service` rejects a `price_per_call` above `MAX_PRICE_PER_CALL`
   (10^12 token units) with `InvalidPrice`, so an extra zero fails loudly and
   lease totals stay far inside `i128` (#275).
+- `create_lease` rejects durations under `MIN_LEASE_DURATION` (60 seconds)
+  with `InvalidDuration`, so a lease cannot expire before its first proxied
+  request; `keylease acquire --duration` checks the same minimum (#276).
 
 ### Security
 

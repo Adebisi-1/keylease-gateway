@@ -2,7 +2,7 @@ extern crate std;
 
 use crate::{
     calculate_payout, Error, KeyleaseCore, KeyleaseCoreClient, Lease, CONTRACT_VERSION,
-    MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
+    MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_LEASE_DURATION, MIN_SERVICE_LEN,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -365,6 +365,44 @@ fn create_lease_validates_its_arguments() {
         .try_create_lease(&h.consumer, &service_id(&h.env), &10, &60)
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::ServiceInactive);
+}
+
+#[test]
+fn create_lease_enforces_the_minimum_duration() {
+    let h = setup();
+    register(&h);
+    let consumer_before = balance(&h, &h.consumer);
+
+    // One second short of the minimum fails before any token moves.
+    let err = h
+        .client
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MIN_LEASE_DURATION - 1),
+        )
+        .unwrap_err();
+    assert_eq!(err.unwrap(), Error::InvalidDuration);
+    assert_eq!(balance(&h, &h.consumer), consumer_before);
+    assert_eq!(h.client.get_config().lease_count, 0);
+
+    // Exactly the minimum and a long lease both succeed.
+    let timestamp = h.env.ledger().timestamp();
+    let short = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &MIN_LEASE_DURATION);
+    assert_eq!(
+        h.client.get_lease(&short).expires_at,
+        timestamp + MIN_LEASE_DURATION
+    );
+    let long = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &(30 * 86_400));
+    assert_eq!(
+        h.client.get_lease(&long).expires_at,
+        timestamp + 30 * 86_400
+    );
 }
 
 #[test]
