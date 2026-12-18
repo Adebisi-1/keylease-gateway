@@ -18,6 +18,7 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--lease': 'on-chain lease id',
   '--token': 'session bearer token',
   '--check-chain': 'also check the lease over Soroban RPC',
+  '--all': 'summarise every stored unexpired lease',
   '--file': 'target env file',
   '--network': 'network name',
   '--rpc': 'Soroban RPC endpoint',
@@ -71,7 +72,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'status',
     summary: 'Inspect a lease or verify a session token',
-    flags: ['--lease', '--token', '--check-chain', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--token', '--check-chain', '--all', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'settle',

@@ -333,6 +333,7 @@ A negative percentage in the baseline column means slower throughput. Recalibrat
 | `keylease status --lease <id>` | Reads live lease state by simulating `get_lease` |
 | `keylease status --token <token>` | Verifies a session token offline |
 | `keylease status --token <token> --check-chain [--json]` | Also checks the referenced lease's on-chain active state, consumer, and remaining quota |
+| `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
 | `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |

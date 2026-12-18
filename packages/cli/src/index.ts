@@ -122,6 +122,7 @@ const OPTION_SPEC = {
   'check-chain': { type: 'boolean' },
   prune: { type: 'boolean' },
   verbose: { type: 'boolean' },
+  all: { type: 'boolean' },
   unset: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -389,6 +390,15 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         checkChain: values['check-chain'] === true,
         json: values.json === true,
       };
+      if (values.all === true) {
+        if (args.lease || args.token || args.checkChain) {
+          throw new CliError(
+            '--all cannot be combined with --lease, --token or --check-chain',
+            'invalid_option',
+          );
+        }
+        return { command: 'status', args: { ...args, all: true } };
+      }
       if (!args.lease && !args.token) {
         throw new CliError('status requires either --lease <id> or --token <session-token>', 'missing_option');
       }
@@ -486,7 +496,7 @@ Usage:
   ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} env     --service <id> [--file <path>]
   ${CLI_NAME} env     --unset [--file <path>]
-  ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain]
+  ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
   ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} sessions [--prune] [--json]
@@ -515,6 +525,7 @@ Options:
   --lease <id>         On-chain lease id (decimal u64)
   --token <token>      Session bearer token to verify offline
   --check-chain        Check the token's current lease over Soroban RPC
+  --all                Summarise usage of every stored unexpired lease (for "status")
   --file <path>        Target env file for "env" (default: .env)
   --unset              Remove the KeyLease session keys from the env file (for "env")
   --network <name>     testnet | mainnet | local (default: testnet)

@@ -490,6 +490,13 @@ describe('parseArgv', () => {
       args: { service: 'weather-api', file: '.env', json: false, unset: true },
     });
 
+    expect(parseArgv(['status', '--all', '--json'])).toEqual({
+      command: 'status',
+      args: { lease: undefined, token: undefined, checkChain: false, json: true, all: true, network: undefined, rpc: undefined, contract: undefined },
+    });
+    expectCliError(() => parseArgv(['status', '--all', '--lease', '1']), 'invalid_option');
+    expectCliError(() => parseArgv(['status', '--all', '--token', 'kls1.a.b']), 'invalid_option');
+
     expectCliError(() => parseArgv(['status']), 'missing_option');
     expect(parseArgv(['status', '--lease', 'lease-1']).command).toBe('status');
     expect(parseArgv(['status', '--token', 'kls1.a.b']).command).toBe('status');
