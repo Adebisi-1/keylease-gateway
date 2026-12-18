@@ -837,7 +837,10 @@ it as an incident-response action and record why it was taken (see
 
 Contract failures are typed (`Error` enum) and surface in the CLI/proxy as
 `Error(Contract, #n)`. The numeric codes are part of the ABI and are only ever
-appended, so the table below is stable across additive releases:
+appended, so the table below is stable across additive releases. The
+[contract error code reference](./docs/contract-errors.md) gives every code's
+exact name, typical cause, fix and CLI message, and which errors the CLI
+checks locally:
 
 | Code | Variant | Meaning |
 | --- | --- | --- |

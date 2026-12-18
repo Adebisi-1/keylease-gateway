@@ -330,7 +330,7 @@ function contractErrorCode(detail: string): number | null {
 
 /**
  * Maps contract error codes to human-readable messages with actionable next steps.
- * See: https://github.com/KeyLease-Security/keylease-gateway#contract-reference
+ * See: https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md
  */
 export interface ErrorMessage {
   /** Human-readable error summary. */
@@ -467,6 +467,11 @@ export class SorobanClient {
       );
     }
     const rpcUrl = env.KEYLEASE_RPC_URL ?? network.rpcUrl;
+    if (rpcUrl.trim().length === 0) {
+      throw new SorobanError('KEYLEASE_RPC_URL is not set: provide a valid Soroban RPC URL');
+    }
+    const contractVar =
+      env.KEYLEASE_CONTRACT_ID !== undefined ? 'KEYLEASE_CONTRACT_ID' : 'KEYLEASE_CONTRACT';
     const contractId = env.KEYLEASE_CONTRACT_ID ?? env.KEYLEASE_CONTRACT;
     if (!contractId) {
       throw new SorobanError(
@@ -474,7 +479,7 @@ export class SorobanClient {
       );
     }
     if (!StrKey.isValidContract(contractId)) {
-      throw new SorobanError(`KEYLEASE_CONTRACT_ID "${contractId}" is not a valid contract address`);
+      throw new SorobanError(`${contractVar} "${contractId}" is not a valid contract address`);
     }
 
     return new SorobanClient({

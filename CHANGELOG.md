@@ -17,6 +17,20 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `docs/contract-errors.md`: every contract error code 1–16 with its exact
+  variant name, typical cause, fix and CLI message, and which errors the CLI
+  checks locally. Linked from the README contract error section, the
+  troubleshooting guide and `keylease help`.
+- Release workflow: keyless cosign signature for a `SHA256SUMS` file covering
+  the package tarballs, contract wasm and SBOMs (`SHA256SUMS.sig`,
+  `SHA256SUMS.pem`), verified in the run before release. The proxy image
+  signature is verified the same way. Release notes include the verification
+  commands.
+- Release workflow: manual runs (`workflow_dispatch`) with a `dry_run` input,
+  on by default, that build, test, package and scan without attesting, signing,
+  pushing or releasing, and print the computed release notes.
+- CI builds `@keylease/cli` and `@keylease/proxy` in separate steps, so a build
+  failure names its package.
 - `docs/troubleshooting.md`: exact CLI codes, token codes, contract traps and
   proxy 401/403 denials with the command or configuration change that fixes
   them.
@@ -40,10 +54,8 @@ packages and workspace remain at `0.1.0`.
   this change.
 - `docs/troubleshooting.md` now lists `extend_lease` among the raising entry
   points for contract codes 2, 3, 5, 6, 7, 9, 10, 11 and 13.
-- `contract_updated` now publishes a map `{ new_wasm_hash, previous_version }`
-  instead of the bare hash, so indexers can tell which contract version they
-  were indexing before an upgrade. Topics are unchanged. The event is new in
-  this unreleased `0.3.0`, so no released version used the old shape (#281).
+- `keylease help` links the contract error code reference instead of a README
+  anchor that no longer exists.
 
 ### Fixed
 

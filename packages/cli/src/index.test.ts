@@ -650,6 +650,12 @@ describe('renderHelp', () => {
       expect(help).toContain(needle);
     }
   });
+
+  it('links the contract error code reference', () => {
+    expect(renderHelp()).toContain(
+      'https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md',
+    );
+  });
 });
 
 describe('run', () => {
