@@ -83,7 +83,7 @@ pub enum Error {
     /// Service id is empty, longer than `MAX_SERVICE_LEN` or has a byte
     /// outside `[A-Za-z0-9._-]`.
     InvalidService = 17,
-    /// `init` was called with the same address as admin and gateway.
+    /// `init` or `set_gateway` was given the admin's address as gateway.
     SameAdminAndGateway = 18,
     /// `create_lease` while the admin has paused new leases.
     Paused = 19,
@@ -96,6 +96,10 @@ pub struct Config {
     /// SEP-41 token used for escrow (the native SAC on most deployments).
     pub token: Address,
     /// Account allowed to commit served calls (`use_call`).
+    ///
+    /// Invariant: never equal to `admin`. `init` and `set_gateway` both reject
+    /// it with [`Error::SameAdminAndGateway`], so the key that commits quota
+    /// cannot also rotate roles, pause or upgrade the contract.
     pub gateway: Address,
     pub lease_count: u64,
     /// Emergency switch for new leases. While `true`, `create_lease` fails
@@ -372,9 +376,15 @@ impl KeyleaseCore {
     }
 
     /// Admin-only: rotate the account that commits on-chain quota.
+    ///
+    /// The new gateway may not be the admin (`SameAdminAndGateway`), the same
+    /// separation of roles `init` enforces.
     pub fn set_gateway(env: Env, gateway: Address) -> Result<(), Error> {
         let mut config = load_config(&env)?;
         config.admin.require_auth();
+        if gateway == config.admin {
+            return Err(Error::SameAdminAndGateway);
+        }
         config.gateway = gateway.clone();
         store_config(&env, &config);
         env.events().publish(

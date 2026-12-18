@@ -695,6 +695,30 @@ fn gateway_can_be_rotated_by_the_admin() {
     assert_eq!(h.client.remaining_calls(&1), 0);
 }
 
+#[test]
+fn set_gateway_rejects_the_admin_address() {
+    use soroban_sdk::testutils::Events as _;
+
+    let h = setup();
+    let err = h.client.try_set_gateway(&h.admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
+    // The failed call published no `gateway` event and changed nothing.
+    assert!(h.env.events().all().events().is_empty());
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+}
+
+#[test]
+fn init_rejects_the_same_admin_and_gateway() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let contract_id = env.register(KeyleaseCore, ());
+    let client = KeyleaseCoreClient::new(&env, &contract_id);
+    let err = client.try_init(&admin, &token, &admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
+}
+
 /// Negative authorisation coverage.
 ///
 /// `setup()` mocks every signature, so a missing `require_auth` regression is
