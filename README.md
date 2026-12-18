@@ -324,6 +324,7 @@ A negative percentage in the baseline column means slower throughput. Recalibrat
 | `keylease env --service <id> [--file .env] [--lease <id>]` | Writes the temporary keys of an acquired lease into a local `.env`. Selects newest unexpired lease by default, or explicit lease via `--lease <id>` |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session |
 | `keylease env --service <id> [--file .env]` | Writes the temporary keys of an acquired lease into a local `.env` |
+| `keylease env --unset [--file .env]` | Removes the KeyLease session keys (`KEYLEASE_SESSION_TOKEN`, `KEYLEASE_LEASE_ID`, `KEYLEASE_SERVICE`, …) from the `.env`, keeping every other line |
 | `keylease status --lease <id>` | Reads live lease state by simulating `get_lease` |
 | `keylease status --token <token>` | Verifies a session token offline |
 | `keylease status --token <token> --check-chain [--json]` | Also checks the referenced lease's on-chain active state, consumer, and remaining quota |
@@ -569,6 +570,14 @@ KEYLEASE_LEASE_ID=...
 
 This ensures that stale or duplicate exported tokens cannot accidentally shadow
 the active lease credentials in shells that process both lines.
+
+To clean up after a lease expires, run `keylease env --unset [--file .env]`. It
+removes every key `keylease env` writes (`KEYLEASE_SERVICE`, `KEYLEASE_LEASE_ID`,
+`KEYLEASE_CONSUMER`, `KEYLEASE_SESSION_TOKEN`, `KEYLEASE_CALLS_LIMIT`,
+`KEYLEASE_ISSUED_AT`, `KEYLEASE_EXPIRES_AT`), with or without an `export`
+prefix, and leaves comments, blank lines and other variables (including
+configuration such as `KEYLEASE_NETWORK`) untouched. A missing file is not an
+error and is not created.
 
 #### Session store format
 

@@ -23,6 +23,7 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--rpc': 'Soroban RPC endpoint',
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
+  '--unset': 'remove KeyLease session keys from the env file',
   '--json': 'machine-readable JSON output',
   '--help': 'show help',
   '--version': 'show the CLI version',
@@ -64,7 +65,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'env',
     summary: 'Write session keys into a local .env file',
-    flags: ['--service', '--file', '--json', '--help'],
+    flags: ['--service', '--file', '--unset', '--json', '--help'],
   },
   {
     name: 'status',

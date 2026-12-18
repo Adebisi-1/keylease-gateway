@@ -118,6 +118,7 @@ const OPTION_SPEC = {
   json: { type: 'boolean' },
   'check-chain': { type: 'boolean' },
   prune: { type: 'boolean' },
+  unset: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -363,10 +364,15 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     }
     case 'env': {
       ensureNoPositionals(positionals);
+      const unset = values.unset === true;
       const args: EnvArgs = {
-        service: serviceFrom(values, options),
+        // --unset removes every KeyLease-managed key, so no service is needed.
+        service: unset
+          ? (optionalString(values, 'service') ?? options.defaultService ?? '')
+          : serviceFrom(values, options),
         file: optionalString(values, 'file') ?? '.env',
         json: values.json === true,
+        ...(unset ? { unset: true } : {}),
       };
       return { command: 'env', args };
     }
@@ -475,6 +481,7 @@ export function renderHelp(): string {
 Usage:
   ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} env     --service <id> [--file <path>]
+  ${CLI_NAME} env     --unset [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain]
   ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
@@ -505,6 +512,7 @@ Options:
   --token <token>      Session bearer token to verify offline
   --check-chain        Check the token's current lease over Soroban RPC
   --file <path>        Target env file for "env" (default: .env)
+  --unset              Remove the KeyLease session keys from the env file (for "env")
   --network <name>     testnet | mainnet | local (default: testnet)
   --rpc <url>          Soroban RPC endpoint override
   --contract <id>      keylease-core contract id override

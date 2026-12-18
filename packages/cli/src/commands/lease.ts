@@ -54,6 +54,8 @@ export interface EnvArgs {
   file: string;
   json: boolean;
   lease?: string;
+  /** Remove the KeyLease-managed keys from `file` instead of writing them. */
+  unset?: boolean;
 }
 
 export interface QuoteArgs extends NetworkArgs {
@@ -671,6 +673,79 @@ export function envEntriesFor(session: LeaseSession): Record<string, string> {
   };
 }
 
+/** Every key `keylease env` manages; `keylease env --unset` removes exactly these. */
+export const ENV_MANAGED_KEYS: readonly string[] = [
+  'KEYLEASE_SERVICE',
+  'KEYLEASE_LEASE_ID',
+  'KEYLEASE_CONSUMER',
+  'KEYLEASE_SESSION_TOKEN',
+  'KEYLEASE_CALLS_LIMIT',
+  'KEYLEASE_ISSUED_AT',
+  'KEYLEASE_EXPIRES_AT',
+];
+
+/**
+ * Removes assignments of `keys` from `.env` text, with or without an `export`
+ * prefix. Comments, blank lines, line endings and every other variable are kept
+ * verbatim. Returns the new text and the keys removed (each listed once).
+ */
+export function unsetEnv(
+  existing: string,
+  keys: readonly string[] = ENV_MANAGED_KEYS,
+): { text: string; removed: string[] } {
+  if (existing.length === 0) return { text: existing, removed: [] };
+  const managed = new Set(keys);
+  const removed = new Set<string>();
+  const kept = existing.split('\n').filter((line) => {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+    const key = match?.[1];
+    if (key === undefined || !managed.has(key)) return true;
+    removed.add(key);
+    return false;
+  });
+  return { text: kept.join('\n'), removed: [...removed] };
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+/** `keylease env --unset [--file .env]`: strips the managed keys from `file`. */
+async function unsetEnvCommand(
+  args: EnvArgs,
+  io: CliIo,
+  read: (path: string) => Promise<string>,
+  write: (path: string, contents: string) => Promise<void>,
+): Promise<number> {
+  let existing: string;
+  try {
+    existing = await read(args.file);
+  } catch (error) {
+    if (!isMissingFileError(error)) throw error;
+    existing = '';
+  }
+
+  const { text, removed } = unsetEnv(existing);
+  // Only rewrite when something changed, so a missing file is never created.
+  if (removed.length > 0) {
+    await write(args.file, text);
+  }
+
+  if (args.json) {
+    io.out(JSON.stringify({ file: args.file, removed }, null, 2));
+  } else if (removed.length === 0) {
+    io.out(`No KeyLease keys found in ${args.file}`);
+  } else {
+    io.out(`Removed ${removed.length} keys from ${args.file}`);
+    io.out(`  ${removed.join(', ')}`);
+  }
+  return 0;
+}
+
 /** Values made only of shell-safe characters are written without quotes. */
 const ENV_BARE_VALUE = /^[A-Za-z0-9_.:@/-]+$/;
 
@@ -729,6 +804,9 @@ export function mergeEnv(existing: string, entries: Record<string, string>): str
  * Writes the temporary session keys of a previously acquired lease into a local
  * `.env` file so shell tooling can pick them up. Selects the newest unexpired lease
  * by default, or explicit lease via --lease.
+ *
+ * With `--unset`, removes the KeyLease-managed keys from `file` instead
+ * (see {@link unsetEnv}); a missing file is not an error and is not created.
  */
 export async function envCommand(
   args: EnvArgs,
@@ -739,6 +817,10 @@ export async function envCommand(
   const read = deps.readFile ?? ((path: string) => readFile(path, 'utf8'));
   const write =
     deps.writeFile ?? ((path: string, contents: string) => writeFile(path, contents, { mode: 0o600 }));
+  if (args.unset) {
+    return unsetEnvCommand(args, io, read, write);
+  }
+
   const now = deps.now ?? (() => Date.now());
   const currentSeconds = Math.floor(now() > 1e11 ? now() / 1000 : now());
 

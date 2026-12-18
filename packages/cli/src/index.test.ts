@@ -481,6 +481,15 @@ describe('parseArgv', () => {
       args: { service: 'weather-api', file: '.env', json: false },
     });
 
+    expect(parseArgv(['env', '--unset', '--file', 'app.env'])).toEqual({
+      command: 'env',
+      args: { service: '', file: 'app.env', json: false, unset: true },
+    });
+    expect(parseArgv(['env', '--unset'], { defaultService: 'weather-api' })).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false, unset: true },
+    });
+
     expectCliError(() => parseArgv(['status']), 'missing_option');
     expect(parseArgv(['status', '--lease', 'lease-1']).command).toBe('status');
     expect(parseArgv(['status', '--token', 'kls1.a.b']).command).toBe('status');
