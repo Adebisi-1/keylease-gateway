@@ -330,7 +330,7 @@ function contractErrorCode(detail: string): number | null {
 
 /**
  * Maps contract error codes to human-readable messages with actionable next steps.
- * See: https://github.com/KeyLease-Security/keylease-gateway#contract-reference
+ * See: https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md
  */
 export interface ErrorMessage {
   /** Human-readable error summary. */
