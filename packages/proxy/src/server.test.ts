@@ -8,8 +8,7 @@ import {
   buildProxyServer,
   buildUpstreamHeaders,
   copyResponseHeaders,
-  isCorsPreflight,
-  proxyClientErrorHandler,
+  DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
   resolveUpstreamUrl,
   drainProxyServer,
 } from './server.js';
@@ -199,6 +198,34 @@ describe('proxy routing', () => {
     expect(res.statusCode).toBe(401);
     expect(res.json()).toMatchObject({ error: 'missing_token' });
     expect(calls).toHaveLength(0);
+    expect(provider.getLeaseState).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('returns 401 invalid_authorization for malformed bearer schemes', async () => {
+    const provider: LeaseStateProvider = { getLeaseState: vi.fn(async () => leaseState()) };
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier(provider),
+      fetchImpl: stubFetch(() => okJson({ upstream: true })).impl,
+    });
+
+    for (const authorization of [
+      'Basic dXNlcjpwYXNz',
+      'Bearer',
+      'Bearer token extra',
+      'Bearer token, Bearer another',
+    ]) {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/v1/weather',
+        headers: { authorization },
+      });
+
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toMatchObject({ error: 'invalid_authorization' });
+    }
+
     expect(provider.getLeaseState).not.toHaveBeenCalled();
     await app.close();
   });
@@ -580,6 +607,46 @@ describe('proxy routing', () => {
       expect(upstreamSignal?.aborted).toBe(true);
       expect(verifier.localCalls('lease-1')).toBe(1);
       expect(proxyErrorLogged).toBe(false);
+    } finally {
+      client.destroy();
+      await app.close();
+    }
+  });
+
+  it('cancels a streaming upstream body when the client disconnects', async () => {
+    let markBodyCancelled!: () => void;
+    const bodyCancelled = new Promise<void>((resolve) => {
+      markBodyCancelled = resolve;
+    });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('partial response'));
+      },
+      cancel() {
+        markBodyCancelled();
+      },
+    });
+    const { impl } = stubFetch(() => new Response(body, { headers: { 'content-type': 'text/plain' } }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+    const address = await app.listen({ host: '127.0.0.1', port: 0 });
+    const client = httpRequest(address, {
+      method: 'GET',
+      path: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    client.on('error', () => {});
+    client.on('response', (response) => {
+      response.once('data', () => response.destroy());
+    });
+    client.end();
+
+    try {
+      await bodyCancelled;
+      expect(await drainProxyServer(app, 1_000)).toBe('drained');
     } finally {
       client.destroy();
       await app.close();
@@ -1190,6 +1257,105 @@ describe('resolveConfig KEYLEASE_UPSTREAM_TIMEOUT_MS', () => {
 
     expect(res.statusCode).toBe(504);
     expect(res.json()).toMatchObject({ error: 'gateway_timeout' });
+    await app.close();
+  });
+});
+
+describe('KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS', () => {
+  const baseEnv = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' };
+
+  it('defaults to 15000 ms and accepts non-negative integer values', () => {
+    expect(resolveConfig(baseEnv).responseHeaderTimeoutMs).toBe(
+      DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
+    );
+    expect(describeConfig(resolveConfig(baseEnv))).toMatchObject({
+      responseHeaderTimeoutMs: DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
+    });
+    expect(
+      resolveConfig({ ...baseEnv, KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS: '2500' })
+        .responseHeaderTimeoutMs,
+    ).toBe(2_500);
+    expect(
+      resolveConfig({ ...baseEnv, KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS: '0' })
+        .responseHeaderTimeoutMs,
+    ).toBe(0);
+  });
+
+  it('rejects negative, fractional or non-numeric values', () => {
+    for (const bad of ['-1', '1.5', 'abc', '']) {
+      expect(() =>
+        resolveConfig({ ...baseEnv, KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS: bad }),
+      ).toThrow(ProxyConfigError);
+    }
+  });
+
+  it('returns 504 when upstream response headers exceed their deadline', async () => {
+    const { impl } = stubFetch(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => reject(signal?.reason);
+          if (signal?.aborted) abort();
+          else signal?.addEventListener('abort', abort, { once: true });
+        }),
+    );
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      requestTimeoutMs: 250,
+      responseHeaderTimeoutMs: 10,
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+
+    expect(res.statusCode).toBe(504);
+    expect(res.json()).toMatchObject({ error: 'gateway_timeout' });
+    await app.close();
+  });
+
+  it('keeps the header deadline from interrupting a slower response body', async () => {
+    const { impl } = stubFetch(
+      (_url, init) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('slow body'));
+              const signal = init?.signal;
+              const closeTimer = setTimeout(() => {
+                signal?.removeEventListener('abort', abort);
+                controller.close();
+              }, 40);
+              const abort = () => {
+                clearTimeout(closeTimer);
+                controller.error(signal?.reason);
+              };
+              signal?.addEventListener('abort', abort, { once: true });
+            },
+          }),
+          { headers: { 'content-type': 'text/plain' } },
+        ),
+    );
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      requestTimeoutMs: 250,
+      responseHeaderTimeoutMs: 10,
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBe('slow body');
     await app.close();
   });
 });
