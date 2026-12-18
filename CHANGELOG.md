@@ -27,6 +27,9 @@ packages and workspace remain at `0.1.0`.
 - `docs/migration.md`: step-by-step migration guide from static API keys to
   KeyLease prepaid leases and `kls1` session tokens for providers, server-side
   clients, and CLI/CI tooling.
+- `docs/architecture.md`: detailed Mermaid sequence diagram of proxied request
+  verification (token check, cache lookup, single-flight RPC simulation, quota
+  checks, upstream forwarding, and asynchronous `use_call` batching).
 - `docs/troubleshooting.md`: exact CLI codes, token codes, contract traps and
   proxy 401/403 denials with the command or configuration change that fixes
   them.
