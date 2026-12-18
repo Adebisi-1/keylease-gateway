@@ -196,7 +196,7 @@ payment.
 contracts/keylease-core/src
   lib.rs                   Soroban contract: init, services, leases, escrow,
                            use_call, settle, revoke, views
-  test.rs                  contract tests (SAC mock, auth, settlement maths)
+  test.rs                  contract tests (SAC mock, auth, settlement maths, ABI version)
 packages/cli/src
   index.ts                 argv parsing + dispatch (pure, unit tested)
   token.ts                 ed25519 session bearer token codec
