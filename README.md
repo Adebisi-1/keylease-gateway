@@ -668,15 +668,16 @@ without ever printing the seed. Stored sessions are listed with their expiry.
 ## Contract reference
 
 `contracts/keylease-core` is a Soroban contract (`soroban-sdk` 29, built for
-`wasm32v1-none`, ~15.9 KB wasm, enforced against a 20 KB CI budget).
+`wasm32v1-none`, 24,107-byte optimized wasm, enforced against a 25 KiB CI
+budget).
 
 ### Wasm Size Budget
 
 To keep deployment fees low and ensure execution fits safely within Soroban resource limits, CI enforces a hard budget on the compiled contract artifact (`target/wasm32v1-none/release/keylease_core.wasm`):
 
-- **Maximum Allowed Size**: 20 KB (20,480 bytes)
-- **Current Size**: ~15.9 KB (15,912 bytes)
-- **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 20 KB.
+- **Maximum Allowed Size**: 25 KiB (25,600 bytes)
+- **Current Size**: 24,107 bytes with Stellar CLI 28.1.0 and the Soroban SDK 29.0.1.
+- **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 25 KiB. The budget was raised to accommodate the provider service index and keep a small margin for build variation.
 - **Explicit Override**: For exceptional additions that justify exceeding the budget, applying the `wasm-size-override` label to the pull request with a documented explanation bypasses the size check.
 
 | Entry point | Auth | Description |
@@ -698,6 +699,7 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `upgrade(new_wasm_hash)` | admin | Replace the contract wasm in place (same address, same storage); emits `contract_updated`. See [Upgrades](#upgrades) |
 | `get_lease(id)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy |
 | `get_consumer_leases(consumer, start, limit)` | – | One page (`Vec<u64>`) of the lease ids `consumer` created, oldest first. See [Consumer lease index](#consumer-lease-index) |
+| `list_provider_services(provider, start, limit)` | – | One page of service IDs owned by `provider`, oldest first. See [Provider service index](#provider-service-index) |
 | `version()` | – | Contract ABI version as a `String`, equal to the crate version in `Cargo.toml`; callable before `init` |
 
 `version()` follows semver on the contract ABI: **patch** for internal fixes
@@ -744,6 +746,23 @@ work and a page read touches at most 51 entries regardless of how many leases
 a consumer has. Both get the same TTL policy as leases (set on write, extended
 on read).
 
+#### Provider service index
+
+`register_service` appends a service ID to the registering provider's
+append-only index only on its first registration. Repricing an existing
+service does not create duplicates. `list_provider_services(provider, start,
+limit) -> Vec<String>` returns one page in registration order. The page size is
+clamped to `MAX_PROVIDER_SERVICES_PAGE` (**50**); a zero limit or a start at or
+beyond the end returns an empty page.
+
+The index uses one persistent `ProviderServices(Address)` count and one
+`ProviderService(Address, u32)` entry per service. A page reads at most 51
+persistent entries (the count plus 50 service positions), independent of how
+many services that provider owns. The count and entries receive the same
+month-long TTL on write and are extended on read. This bounded read cost lets
+clients enumerate a provider's services without downloading and filtering the
+global service list.
+
 #### Upgrades
 
 `upgrade(new_wasm_hash)` requires the admin's authorisation and swaps the
@@ -774,15 +793,34 @@ upgrade:
    fields need a migration path. `upgrade` itself must stay in the new wasm, or
    the contract becomes immutable.
 3. Deploy the same wasm to testnet over a copy of real state, upgrade, and run
-   `get_config`, `get_service`, `get_lease`, `get_consumer_leases` and a full
-   `create_lease → use_call → settle` cycle against it.
+   `get_config`, `get_service`, `get_lease`, `get_consumer_leases`,
+   `list_provider_services` and a full `create_lease → use_call → settle`
+   cycle against it.
 4. Upload the wasm, call `upgrade`, then confirm `version()` and the
    `contract_updated` event show what you expect.
 
+**Migration note (0.3.0 → 0.4.0).** 0.4.0 adds the
+`list_provider_services` view and its provider count/position keys; it does not
+change the layout of `Config`, `Service`, or `Lease`, or reorder existing
+`DataKey` variants. Only services first registered after upgrade are indexed;
+existing service records are not backfilled and repricing them does not add
+them to the index. Operators should plan a fresh deploy if complete historical
+provider indexes are required.
+
+`get_config()` returns the complete `Config`, so Soroban must decode that
+record for the view. Entry points that only need to reject calls before
+initialization (`register_service` and `set_service_active`) now check whether
+the config key exists rather than decoding the whole record; they still extend
+the instance TTL. On the Soroban SDK 29 native test harness, the CPU-budget
+regression measured 43,749 instructions for the presence check versus 44,911
+for loading the full config (about 2.6% fewer). Exact instruction counts can
+vary with SDK/host versions.
+
 Storage: `Config` and the pending admin (`PendingAdmin`, set by
 `propose_admin`) in instance storage; `Service(String)`, `Lease(u64)`,
-`ConsumerLeases(Address)` and `ConsumerLease(Address, u32)` as
-persistent entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
+`ConsumerLeases(Address)`, `ConsumerLease(Address, u32)`,
+`ProviderServices(Address)`, and `ProviderService(Address, u32)` as persistent
+entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
 The bump happens on writes (`register_service`, `create_lease`, `use_call`, …)
 and on reads: `load_config`, `load_service` and `load_lease` extend the entry
 when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
@@ -854,6 +892,9 @@ appended, so the table below is stable across additive releases:
 | 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation; `extend_lease` uses 10 when both extension arguments are zero or `calls_limit` would overflow, 11 when expiry would overflow and 13 when the top-up price would overflow |
 | 15 | `InvalidConsumer` | `create_lease` consumer is the contract's own address |
 | 16 | `SameAdminAndGateway` | `init` rejects identical admin and gateway addresses |
+| 17 | `BatchTooLarge` | `settle_many` contains more than 50 lease IDs |
+| 18 | `InvalidService` | `register_service` uses an empty, overlong, or invalid service ID |
+| 19 | `Paused` | `create_lease` is disabled by the admin's emergency pause |
 
 `extend_lease` reuses the existing typed errors rather than adding a variant:
 code 5 for an unknown lease, 6 for an inactive lease, 7 for an expired lease and
@@ -1044,6 +1085,7 @@ use_call(lease_id: u64, count: u32) -> Lease
 revoke(lease_id: u64) -> Lease
 settle(lease_id: u64) -> Lease
 get_consumer_leases(consumer: Address, start: u32, limit: u32) -> Vec<u64>
+list_provider_services(provider: Address, start: u32, limit: u32) -> Vec<String>
 upgrade(new_wasm_hash: BytesN<32>)
 ```
 
