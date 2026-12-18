@@ -17,6 +17,13 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- ESLint `no-console` enforcement in `packages/**/src` (disallowing `console.log`,
+  `console.info`, and `console.debug` while allowing `console.warn` and
+  `console.error`, with test files configured separately).
+- CI changelog check workflow (`.github/workflows/changelog-check.yml` and
+  `scripts/changelog-check.mjs`) requiring an added entry under
+  `## [Unreleased]` for PRs with user-facing labels (`enhancement`, `bug`,
+  `security`), with `skip-changelog`, docs-only, and non-behaviour chore exemptions.
 - `docs/troubleshooting.md`: exact CLI codes, token codes, contract traps and
   proxy 401/403 denials with the command or configuration change that fixes
   them.
