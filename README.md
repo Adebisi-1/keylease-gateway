@@ -779,15 +779,9 @@ upgrade:
 4. Upload the wasm, call `upgrade`, then confirm `version()` and the
    `contract_updated` event show what you expect.
 
-Storage: `Config` and the pending admin (`PendingAdmin`, set by
-`propose_admin`) in instance storage; `Service(String)`, `Lease(u64)`,
-`ConsumerLeases(Address)` and `ConsumerLease(Address, u32)` as
-persistent entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
-The bump happens on writes (`register_service`, `create_lease`, `use_call`, …)
-and on reads: `load_config`, `load_service` and `load_lease` extend the entry
-when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
-read stays alive. `extend_ttl` is a no-op above the threshold, so the hot read
-path costs one storage access and no write.
+For the complete `DataKey` value and writer table, storage tiers, TTL policy,
+and upgrade compatibility risks, see [Contract storage layout and TTL
+strategy](./docs/architecture.md#contract-storage-layout-and-ttl-strategy).
 Events: `init`, `gateway`, `admin_proposed`, `admin_changed`,
 `service_registered`, `lease_created`, `calls_committed`, `lease_revoked`,
 `lease_settled`, `contract_updated`.
