@@ -209,6 +209,8 @@ function requireDuration(values: ParsedOptions): number {
     );
   }
   return duration;
+}
+
 function validateRpcUrl(url: string): void {
   // Validate RPC URL at parse time to catch typos early
   let parsed: URL;

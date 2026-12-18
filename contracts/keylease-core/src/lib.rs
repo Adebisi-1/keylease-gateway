@@ -46,6 +46,20 @@ const EXTEND_TO: u32 = DAY_IN_LEDGERS * 30;
 /// count) and stays well inside the per-transaction read budget.
 pub const MAX_CONSUMER_LEASES_PAGE: u32 = 50;
 
+/// Allowed service identifier bounds. Identifiers are stored and compared
+/// byte-for-byte; whitespace is rejected rather than trimmed.
+pub const MIN_SERVICE_LEN: u32 = 1;
+pub const MAX_SERVICE_LEN: u32 = 64;
+/// Lease duration bounds in seconds (1 second to 365 days).
+pub const MIN_LEASE_DURATION: u64 = 1;
+pub const MAX_LEASE_DURATION: u64 = 365 * 24 * 3600;
+/// Maximum calls allowed in a single lease.
+pub const MAX_CALLS: u32 = 1_000_000;
+/// Maximum service list page size.
+pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
+/// Maximum leases accepted by `settle_many`.
+pub const MAX_SETTLE_BATCH: u32 = 50;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -66,8 +80,14 @@ pub enum Error {
     Unauthorized = 14,
     /// `create_lease` was called with the contract itself as consumer.
     InvalidConsumer = 15,
+    /// `init` rejects identical admin and gateway addresses.
+    SameAdminAndGateway = 16,
+    /// `create_lease` was blocked by the admin's emergency pause.
+    Paused = 17,
+    /// `register_service` was called with an invalid service id.
+    InvalidService = 18,
     /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
-    BatchTooLarge = 16,
+    BatchTooLarge = 19,
 }
 
 #[contracttype]
@@ -121,6 +141,8 @@ pub enum DataKey {
     /// Admin nominated by the current admin, awaiting `accept_admin`.
     PendingAdmin,
     Service(soroban_sdk::String),
+    /// List of registered service IDs in insertion order (append-only).
+    ServiceList,
     Lease(u64),
     /// Number of leases ever created by a consumer (`u32`). Together with
     /// `ConsumerLease` this forms the consumer's append-only lease index.
@@ -205,7 +227,11 @@ fn store_config(env: &Env, config: &Config) {
 }
 
 /// Validates that a service identifier is non-empty, at most `MAX_SERVICE_LEN` bytes,
-/// and contains only ASCII alphanumeric characters, hyphens, underscores, or dots.
+/// contains only ASCII alphanumeric characters, hyphens, underscores, or dots,
+/// and has no whitespace (including no leading or trailing whitespace).
+///
+/// Identifiers are never trimmed or normalised on chain: a rejected id is
+/// never stored, and an accepted id is stored exactly as given.
 pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let len = service.len();
     if !(MIN_SERVICE_LEN..=MAX_SERVICE_LEN).contains(&len) {
@@ -214,6 +240,14 @@ pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let mut buf = [0u8; MAX_SERVICE_LEN as usize];
     let slice = &mut buf[..len as usize];
     service.copy_into_slice(slice);
+    // Whitespace rule: reject whitespace-only ids and any leading/trailing
+    // whitespace instead of trimming.
+    if slice.iter().all(|b| b.is_ascii_whitespace())
+        || slice[0].is_ascii_whitespace()
+        || slice[slice.len() - 1].is_ascii_whitespace()
+    {
+        return Err(Error::InvalidService);
+    }
     for &b in slice.iter() {
         let is_allowed = matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.');
         if !is_allowed {
@@ -249,6 +283,47 @@ fn store_lease(env: &Env, lease: &Lease) {
     let key = DataKey::Lease(lease.id);
     env.storage().persistent().set(&key, lease);
     bump_persistent_ttl(env, &key);
+}
+
+fn load_service_list(env: &Env) -> soroban_sdk::Vec<soroban_sdk::String> {
+    let key = DataKey::ServiceList;
+    if let Some(list) = env.storage().persistent().get(&key) {
+        bump_persistent_ttl(env, &key);
+        list
+    } else {
+        soroban_sdk::Vec::new(env)
+    }
+}
+
+fn store_service_list(env: &Env, list: &soroban_sdk::Vec<soroban_sdk::String>) {
+    let key = DataKey::ServiceList;
+    env.storage().persistent().set(&key, list);
+    bump_persistent_ttl(env, &key);
+}
+
+/// Event helpers for admin handover, keeping the versioned payload shape.
+pub mod events {
+    use super::*;
+
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    pub fn emit_admin_proposed(env: &Env, current_admin: &Address, new_admin: &Address) {
+        env.events().publish(
+            (
+                Symbol::new(env, "admin_proposed"),
+                current_admin.clone(),
+                new_admin.clone(),
+            ),
+            (SCHEMA_VERSION, env.ledger().timestamp()),
+        );
+    }
+
+    pub fn emit_admin_changed(env: &Env, new_admin: &Address) {
+        env.events().publish(
+            (Symbol::new(env, "admin_changed"), new_admin.clone()),
+            (SCHEMA_VERSION, env.ledger().timestamp()),
+        );
+    }
 }
 
 /// Number of entries in `consumer`'s lease index (`0` if they never leased).
@@ -419,11 +494,14 @@ impl KeyleaseCore {
             return Err(Error::InvalidPrice);
         }
         let key = DataKey::Service(service.clone());
-        if let Some(existing) = env.storage().persistent().get::<_, Service>(&key) {
+        let existing = env.storage().persistent().get::<_, Service>(&key);
+        if let Some(existing) = &existing {
             if existing.provider != provider {
                 return Err(Error::Unauthorized);
             }
         }
+        let is_new = existing.is_none();
+        let lease_count = existing.map(|s| s.lease_count).unwrap_or(0);
         let stored = Service {
             provider: provider.clone(),
             service: service.clone(),
@@ -535,6 +613,9 @@ impl KeyleaseCore {
             .ok_or(Error::InvalidDuration)?;
 
         let mut config = load_config(&env)?;
+        if config.paused {
+            return Err(Error::Paused);
+        }
         let mut stored = load_service(&env, &service)?;
         if !stored.active {
             return Err(Error::ServiceInactive);

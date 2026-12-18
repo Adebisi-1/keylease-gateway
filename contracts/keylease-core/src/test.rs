@@ -172,8 +172,15 @@ fn register_service_validates_service_id_length_and_charset() {
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidService);
 
-    // Whitespace
-    for invalid in &["hello world", " leading", "trailing ", " \t "] {
+    // Whitespace: spaces-only, leading, trailing, and internal whitespace are
+    // all rejected instead of being trimmed.
+    for invalid in &[
+        "   ",
+        " hello",
+        "trailing ",
+        "hello world",
+        " \t ",
+    ] {
         let s = String::from_str(&h.env, invalid);
         let err = h
             .client
@@ -181,6 +188,14 @@ fn register_service_validates_service_id_length_and_charset() {
             .unwrap_err();
         assert_eq!(err.unwrap(), Error::InvalidService);
     }
+
+    // Valid id with an internal dash is stored exactly as given.
+    let dashed = String::from_str(&h.env, "weather-api");
+    let stored = h
+        .client
+        .register_service(&h.provider, &dashed, &100);
+    assert_eq!(stored.service, dashed);
+    assert_eq!(h.client.get_service(&dashed).service, dashed);
 
     // Control characters
     for invalid in &["api\nservice", "api\x00null", "api\r\n", "api\tname"] {

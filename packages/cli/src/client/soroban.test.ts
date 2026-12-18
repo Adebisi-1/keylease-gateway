@@ -10,6 +10,7 @@ import {
   encodeLeaseState,
   type Transaction,
   validateRpcUrl,
+  validateServiceId,
   type LeaseState,
   type SorobanRpc,
 } from './soroban.js';
@@ -96,6 +97,18 @@ describe('validateRpcUrl', () => {
   it('catches typos like htps:// or htp://', () => {
     expect(() => validateRpcUrl('htps://example.com')).toThrow('scheme');
     expect(() => validateRpcUrl('htp://example.com')).toThrow('scheme');
+  });
+});
+
+describe('validateServiceId', () => {
+  it('rejects whitespace-only ids and leading or trailing whitespace', () => {
+    for (const invalid of ['', '   ', ' hello', 'trailing ', ' \t ', 'hello world']) {
+      expect(() => validateServiceId(invalid)).toThrow();
+    }
+  });
+
+  it('accepts a valid id with an internal dash', () => {
+    expect(() => validateServiceId('weather-api')).not.toThrow();
   });
 });
 
@@ -445,6 +458,9 @@ describe('transaction envelope options', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
 describe('mapContractError', () => {
   it('maps error code 1 (AlreadyInitialized)', () => {
     const msg = mapContractError(1);
