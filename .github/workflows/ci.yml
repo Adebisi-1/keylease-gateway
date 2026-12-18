@@ -33,6 +33,18 @@ jobs:
             exit 1
           fi
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify pnpm lockfile is in sync
+        run: bash scripts/check-pnpm-lockfile.sh
+
   quality:
     name: lint · typecheck · test (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
