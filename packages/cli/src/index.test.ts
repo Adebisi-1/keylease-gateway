@@ -1,6 +1,14 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
-import { CliError, parseArgv, renderHelp, run, type CliIo } from './index.js';
+import {
+  CliError,
+  closestSuggestions,
+  editDistance,
+  parseArgv,
+  renderHelp,
+  run,
+  type CliIo,
+} from './index.js';
 import type { AcquireArgs, LeaseSession, QuoteArgs } from './commands/lease.js';
 import { ContractCallError } from './client/soroban.js';
 
@@ -262,14 +270,6 @@ describe('parseArgv', () => {
     ]);
     expect((withSecret as { args: AcquireArgs }).args.dryRun).toBe(true);
     expect((withSecret as { args: AcquireArgs }).args.secret).toBe(SECRET);
-  });
-
-  it('requires --secret unless --dry-run is set', () => {
-    const error = expectCliError(
-      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1']),
-      'missing_option',
-    );
-    expect(error.message).toContain('--dry-run');
   });
 
   it('requires --service, --calls, --duration and --secret for acquire', () => {
@@ -769,7 +769,6 @@ describe('run', () => {
           store,
           createClient: () => ({
             quote: async () => 5_000,
-            quote: async () => 10,
             createLease: async (params) => {
               seen.push(params);
               return { leaseId: 'lease-abc', txHash: 'deadbeef' };
@@ -810,7 +809,6 @@ describe('run', () => {
         acquire: {
           createClient: () => ({
             quote: async () => 1_000,
-            quote: async () => 10,
             createLease: async () => {
               throw new Error('rpc exploded');
             },
@@ -1003,5 +1001,78 @@ describe('run', () => {
       refunded: 5000,
       txHash: '0x123',
     });
+  });
+});
+
+describe('did-you-mean suggestions', () => {
+  it('computes edit distance and limited suggestions', () => {
+    expect(editDistance('acquire', 'acquire')).toBe(0);
+    expect(editDistance('aquire', 'acquire')).toBe(1);
+    expect(editDistance('kitten', 'sitting')).toBe(3);
+    expect(closestSuggestions('aquire', ['quote', 'acquire', 'env'])).toEqual(['acquire']);
+    expect(closestSuggestions('sessions', ['sessions', 'session'])).toEqual(['sessions', 'session']);
+    expect(closestSuggestions('completely-unknown', ['acquire', 'env'])).toEqual([]);
+  });
+
+  it('suggests the closest command for a typo while keeping exit code 2', () => {
+    const error = expectCliError(() => parseArgv(['aquire']), 'unknown_command');
+    expect(error.exitCode).toBe(2);
+    expect(error.message).toContain('Did you mean');
+    expect(error.message).toContain('acquire');
+  });
+
+  it('suggests the closest option for a misspelled flag', () => {
+    const error = expectCliError(
+      () =>
+        parseArgv([
+          'acquire',
+          '--service',
+          'x',
+          '--calls',
+          '1',
+          '--duration',
+          '1',
+          '--secret',
+          SECRET,
+          '--duraton',
+          '5',
+        ]),
+      'parse_error',
+    );
+    expect(error.exitCode).toBe(2);
+    expect(error.message).toContain('Did you mean');
+    expect(error.message).toContain('--duration');
+  });
+
+  it('does not suggest anything for totally unknown input', () => {
+    const error = expectCliError(() => parseArgv(['zzzzzzzz']), 'unknown_command');
+    expect(error.message).not.toContain('Did you mean');
+  });
+
+  it('returns exact matches unchanged in suggestion helpers', () => {
+    expect(closestSuggestions('env', ['env', 'acquire'])).toEqual(['env']);
+  });
+});
+
+describe('empty required string options', () => {
+  it('rejects empty and whitespace-only --service, --secret, --rpc and --contract as missing', () => {
+    const base = ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET];
+    for (const flag of ['--service', '--secret', '--rpc', '--contract']) {
+      for (const value of ['', '   ']) {
+        const argv = [...base];
+        const index = argv.indexOf(flag);
+        if (index >= 0) {
+          argv[index + 1] = value;
+        } else {
+          argv.push(flag, value);
+        }
+        expectCliError(() => parseArgv(argv), 'missing_option');
+      }
+    }
+  });
+
+  it('keeps internal spaces in identifiers instead of trimming them', () => {
+    const invocation = parseArgv(['quote', '--service', 'weather api #1', '--calls', '1']);
+    expect((invocation as { args: QuoteArgs }).args.service).toBe('weather api #1');
   });
 });

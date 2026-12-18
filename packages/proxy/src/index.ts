@@ -40,9 +40,11 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { SorobanClient } from '@keylease/cli/soroban';
 import {
   buildProxyServer,
+  DEFAULT_CORS_ALLOWED_HEADERS,
+  DEFAULT_CORS_ALLOWED_METHODS,
   DEFAULT_MAX_IN_FLIGHT,
-  DEFAULT_REQUEST_TIMEOUT_MS,
   drainProxyServer,
+  type ResolvedCorsOptions,
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
 import { OnChainQuota, QuotaCapacityWarning, type QuotaSink } from './quota.js';
@@ -62,6 +64,12 @@ export interface ProxyEnv {
   KEYLEASE_QUOTA_FLUSH_MS?: string | undefined;
   KEYLEASE_CACHE_TTL_MS?: string | undefined;
   KEYLEASE_UPSTREAM_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_KEEP_ALIVE_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_REQUEST_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_CORS_ALLOWED_ORIGINS?: string | undefined;
+  KEYLEASE_CORS_ALLOWED_HEADERS?: string | undefined;
+  KEYLEASE_CORS_ALLOW_CREDENTIALS?: string | undefined;
+  KEYLEASE_CORS_MAX_AGE_SECONDS?: string | undefined;
   KEYLEASE_TRUST_PROXY?: string | undefined;
   KEYLEASE_FORWARD_AUTH?: string | undefined;
   KEYLEASE_FORWARD_HEADERS?: string | undefined;
@@ -91,6 +99,10 @@ export interface ResolvedConfig {
   cacheTtlMs: number;
   /** Per-request upstream timeout in milliseconds; 0 disables it. */
   requestTimeoutMs: number;
+  /** Inbound socket keep-alive window in milliseconds. */
+  keepAliveTimeoutMs: number;
+  /** Browser CORS policy. */
+  cors: ResolvedCorsOptions;
   forwardAuthorization: boolean;
   forwardHeaders: string[];
   trustProxy: boolean | number | string[];
@@ -119,7 +131,7 @@ export const MAX_QUOTA_BATCH = 10_000;
 
 export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 72_000;
 export const MAX_KEEP_ALIVE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
-export const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const MAX_REQUEST_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 
 export const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
@@ -127,6 +139,54 @@ export const MAX_CORS_MAX_AGE_SECONDS = 86_400; // 24 hours
 
 const CORS_ORIGIN_WILDCARD = '*';
 const CORS_HEADER_TOKEN = /^[!#$%&'*+.^_`|~0-9a-z-]+$/;
+
+/** Parses a comma-separated CORS origin allowlist; `*` must be used alone. */
+function parseCorsOrigins(raw: string | undefined): string[] {
+  const value = raw?.trim();
+  if (value === undefined || value === '') return [CORS_ORIGIN_WILDCARD];
+  const entries = value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (entries.includes(CORS_ORIGIN_WILDCARD) && entries.length > 1) {
+    throw new ProxyConfigError(
+      'KEYLEASE_CORS_ALLOWED_ORIGINS "*" cannot be combined with explicit origins',
+    );
+  }
+  return entries.map((entry) => {
+    if (entry === CORS_ORIGIN_WILDCARD) return entry;
+    try {
+      return new URL(entry).origin;
+    } catch {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_ORIGINS entry "${entry}" must be "*" or an absolute origin like "https://app.example.com"`,
+      );
+    }
+  });
+}
+
+/** Parses a comma-separated request-header allowlist for preflight responses. */
+function parseCorsHeaders(raw: string | undefined): string[] {
+  const value = raw?.trim();
+  if (value === undefined || value === '') return [...DEFAULT_CORS_ALLOWED_HEADERS];
+  const entries = value
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+  if (entries.includes(CORS_ORIGIN_WILDCARD) && entries.length > 1) {
+    throw new ProxyConfigError(
+      'KEYLEASE_CORS_ALLOWED_HEADERS "*" cannot be combined with explicit headers',
+    );
+  }
+  for (const entry of entries) {
+    if (entry !== CORS_ORIGIN_WILDCARD && !CORS_HEADER_TOKEN.test(entry)) {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_HEADERS entry "${entry}" is not a valid HTTP header name`,
+      );
+    }
+  }
+  return entries;
+}
 
 /**
  * Parses an integer environment value, rejecting non-integers, values below
@@ -145,6 +205,15 @@ function boundedInt(
   if (!Number.isInteger(value) || value < min || value > max) {
     const range = max === Number.MAX_SAFE_INTEGER ? `>= ${min}` : `between ${min} and ${max}`;
     throw new ProxyConfigError(`${name} "${raw}" must be an integer ${range}`);
+  }
+  return value;
+}
+
+function positiveInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  const value = raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new ProxyConfigError(`${name} "${raw}" must be a positive integer`);
   }
   return value;
 }
@@ -241,16 +310,59 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     'KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS',
   );
 
+  const keepAliveTimeoutMs = boundedInt(
+    env.KEYLEASE_KEEP_ALIVE_TIMEOUT_MS,
+    DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+    'KEYLEASE_KEEP_ALIVE_TIMEOUT_MS',
+    { max: MAX_KEEP_ALIVE_TIMEOUT_MS },
+  );
+  // Both environment names feed the timeout exposed on ResolvedConfig:
+  // KEYLEASE_REQUEST_TIMEOUT_MS (inbound deadline, must be positive) takes
+  // precedence; KEYLEASE_UPSTREAM_TIMEOUT_MS allows 0 to disable.
+  const requestTimeoutMs =
+    env.KEYLEASE_REQUEST_TIMEOUT_MS !== undefined
+      ? boundedInt(
+          env.KEYLEASE_REQUEST_TIMEOUT_MS,
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          'KEYLEASE_REQUEST_TIMEOUT_MS',
+          { max: MAX_REQUEST_TIMEOUT_MS },
+        )
+      : env.KEYLEASE_UPSTREAM_TIMEOUT_MS !== undefined
+        ? nonNegativeInt(
+            env.KEYLEASE_UPSTREAM_TIMEOUT_MS,
+            DEFAULT_REQUEST_TIMEOUT_MS,
+            'KEYLEASE_UPSTREAM_TIMEOUT_MS',
+          )
+        : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  const corsOrigins = parseCorsOrigins(env.KEYLEASE_CORS_ALLOWED_ORIGINS);
+  const corsAllowCredentials = env.KEYLEASE_CORS_ALLOW_CREDENTIALS === 'true';
+  if (corsAllowCredentials && corsOrigins.includes(CORS_ORIGIN_WILDCARD)) {
+    throw new ProxyConfigError(
+      'KEYLEASE_CORS_ALLOW_CREDENTIALS requires explicit KEYLEASE_CORS_ALLOWED_ORIGINS (a wildcard origin cannot be combined with credentials)',
+    );
+  }
+  const cors: ResolvedCorsOptions = {
+    allowedOrigins: corsOrigins,
+    allowedHeaders: parseCorsHeaders(env.KEYLEASE_CORS_ALLOWED_HEADERS),
+    allowedMethods: [...DEFAULT_CORS_ALLOWED_METHODS],
+    allowCredentials: corsAllowCredentials,
+    maxAgeSeconds: boundedInt(
+      env.KEYLEASE_CORS_MAX_AGE_SECONDS,
+      DEFAULT_CORS_MAX_AGE_SECONDS,
+      'KEYLEASE_CORS_MAX_AGE_SECONDS',
+      { min: 0, max: MAX_CORS_MAX_AGE_SECONDS },
+    ),
+  };
+
   return {
     upstream,
     host: env.HOST ?? '0.0.0.0',
     port,
     cacheTtlMs,
-    requestTimeoutMs: nonNegativeInt(
-      env.KEYLEASE_UPSTREAM_TIMEOUT_MS,
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      'KEYLEASE_UPSTREAM_TIMEOUT_MS',
-    ),
+    requestTimeoutMs,
+    keepAliveTimeoutMs,
+    cors,
     forwardAuthorization: env.KEYLEASE_FORWARD_AUTH === 'true',
     forwardHeaders: parseForwardHeaders(env.KEYLEASE_FORWARD_HEADERS),
     trustProxy: parseTrustProxy(env.KEYLEASE_TRUST_PROXY),
@@ -418,6 +530,8 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     trustProxy: config.trustProxy,
     metricsEnabled: config.metricsEnabled,
     requestTimeoutMs: config.requestTimeoutMs,
+    keepAliveTimeoutMs: config.keepAliveTimeoutMs,
+    cors: config.cors,
     maxBodyBytes: config.maxBodyBytes,
     maxInFlight: config.maxInFlight,
     circuitBreakerThreshold: config.circuitBreakerThreshold,

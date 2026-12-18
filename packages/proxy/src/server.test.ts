@@ -8,8 +8,6 @@ import {
   buildProxyServer,
   buildUpstreamHeaders,
   copyResponseHeaders,
-  isCorsPreflight,
-  proxyClientErrorHandler,
   resolveUpstreamUrl,
   drainProxyServer,
 } from './server.js';
@@ -1881,5 +1879,101 @@ describe('resolveConfig for rate limit, service id, and circuit breaker', () => 
     expect(resolveConfig({ ...baseEnv, KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS: '5000' }).circuitBreakerCooldownMs).toBe(5000);
     expect(() => resolveConfig({ ...baseEnv, KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS: '0' })).toThrow(ProxyConfigError);
     expect(() => resolveConfig({ ...baseEnv, KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS: '-10' })).toThrow(ProxyConfigError);
+  });
+});
+
+describe('CORS preflight and response headers', () => {
+  it('answers OPTIONS preflight without touching the verifier or upstream', async () => {
+    const { impl, calls } = stubFetch(() => okJson({ upstream: true }));
+    const verifier = makeVerifier({ getLeaseState: async () => leaseState() });
+    const verifySpy = vi.spyOn(verifier, 'verifyAuthorization');
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier,
+      fetchImpl: impl,
+      cors: {
+        allowedOrigins: ['https://app.example.com'],
+        allowedHeaders: ['authorization', 'x-custom'],
+        allowedMethods: ['GET', 'OPTIONS'],
+        maxAgeSeconds: 30,
+      },
+    });
+
+    const res = await app.inject({
+      method: 'OPTIONS',
+      url: '/v1/weather',
+      headers: {
+        origin: 'https://app.example.com',
+        'access-control-request-method': 'GET',
+        'access-control-request-headers': 'Authorization, X-Custom',
+      },
+    });
+
+    expect(res.statusCode).toBe(204);
+    expect(res.headers['access-control-allow-origin']).toBe('https://app.example.com');
+    expect(res.headers['access-control-allow-headers']).toBe('authorization, x-custom');
+    expect(res.headers['access-control-allow-methods']).toBe('GET, OPTIONS');
+    expect(res.headers['access-control-max-age']).toBe('30');
+    expect(res.headers.vary).toContain('Origin');
+    expect(verifySpy).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    await app.close();
+  });
+
+  it('applies CORS headers on proxied responses and credentials when configured', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      cors: {
+        allowedOrigins: ['https://app.example.com'],
+        allowCredentials: true,
+      },
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/weather',
+      headers: {
+        authorization: `Bearer ${mintToken()}`,
+        origin: 'https://app.example.com',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['access-control-allow-origin']).toBe('https://app.example.com');
+    expect(res.headers['access-control-allow-credentials']).toBe('true');
+    expect(res.headers.vary).toContain('Origin');
+    await app.close();
+  });
+
+  it('omits CORS headers for disallowed origins', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      cors: { allowedOrigins: ['https://app.example.com'] },
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/weather',
+      headers: {
+        authorization: `Bearer ${mintToken()}`,
+        origin: 'https://evil.example.com',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    await app.close();
+  });
+
+  it('rejects wildcard origins combined with credentials', () => {
+    expect(() =>
+      buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+        cors: { allowCredentials: true },
+      }),
+    ).toThrow(/wildcard/);
   });
 });
