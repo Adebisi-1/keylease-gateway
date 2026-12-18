@@ -2,7 +2,7 @@ extern crate std;
 
 use crate::{
     calculate_payout, Error, KeyleaseCore, KeyleaseCoreClient, Lease, CONTRACT_VERSION,
-    MAX_LEASE_DURATION, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
+    MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -243,21 +243,39 @@ fn quote_prices_a_batch_of_calls() {
 }
 
 #[test]
-fn quote_rejects_overflowing_totals() {
+fn register_service_caps_the_price_per_call() {
+    let h = setup();
+    let id = service_id(&h.env);
+
+    // Exactly the cap is accepted.
+    let svc = h
+        .client
+        .register_service(&h.provider, &id, &MAX_PRICE_PER_CALL);
+    assert_eq!(svc.price_per_call, MAX_PRICE_PER_CALL);
+
+    // One above the cap, and far above it, are rejected and leave the stored
+    // price untouched.
+    for price in [MAX_PRICE_PER_CALL + 1, i128::MAX] {
+        let err = h
+            .client
+            .try_register_service(&h.provider, &id, &price)
+            .unwrap_err();
+        assert_eq!(err.unwrap(), Error::InvalidPrice);
+    }
+    assert_eq!(h.client.get_service(&id).price_per_call, MAX_PRICE_PER_CALL);
+}
+
+#[test]
+fn quote_at_the_price_cap_fits_in_i128() {
+    // The cap keeps every quote inside i128, so the checked_mul in `quote`
+    // can no longer overflow through a registered price.
     let h = setup();
     h.client
-        .register_service(&h.provider, &service_id(&h.env), &i128::MAX);
-
-    // A single call still fits in i128.
-    assert_eq!(h.client.quote(&service_id(&h.env), &1), i128::MAX);
-    // i128::MAX * 2 overflows: checked_mul must surface InvalidAmount, not trap.
-    let err = h.client.try_quote(&service_id(&h.env), &2).unwrap_err();
-    assert_eq!(err.unwrap(), Error::InvalidAmount);
-    let err = h
-        .client
-        .try_quote(&service_id(&h.env), &u32::MAX)
-        .unwrap_err();
-    assert_eq!(err.unwrap(), Error::InvalidAmount);
+        .register_service(&h.provider, &service_id(&h.env), &MAX_PRICE_PER_CALL);
+    assert_eq!(
+        h.client.quote(&service_id(&h.env), &u32::MAX),
+        MAX_PRICE_PER_CALL * u32::MAX as i128
+    );
 }
 
 #[test]

@@ -55,6 +55,12 @@ pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
 pub const MAX_CALLS: u32 = 1_000_000;
 /// Longest lease: one year in seconds.
 pub const MAX_LEASE_DURATION: u64 = 31_536_000;
+/// Highest `price_per_call` `register_service` accepts: 10^12 token units
+/// (100,000 XLM per call on the native SAC). A price above it is rejected
+/// with `InvalidPrice`, so a slipped extra zero fails loudly, and even
+/// `u32::MAX` calls at this price stay far inside `i128` for observers that
+/// sum lease totals.
+pub const MAX_PRICE_PER_CALL: i128 = 1_000_000_000_000;
 /// Most lease ids one `settle_many` call accepts.
 pub const MAX_SETTLE_BATCH: u32 = 50;
 
@@ -473,6 +479,9 @@ impl KeyleaseCore {
 
     /// Provider-only: register a new priced service or re-price your own.
     ///
+    /// `price_per_call` must be 1 to `MAX_PRICE_PER_CALL`; anything else
+    /// fails with `InvalidPrice`.
+    ///
     /// A service id belongs to the provider that first registered it. Calling
     /// this for an id registered by a *different* provider fails with
     /// `Unauthorized` and leaves the stored service untouched, so nobody can
@@ -489,7 +498,7 @@ impl KeyleaseCore {
         load_config(&env)?;
         provider.require_auth();
         validate_service_id(&service)?;
-        if price_per_call <= 0 {
+        if price_per_call <= 0 || price_per_call > MAX_PRICE_PER_CALL {
             return Err(Error::InvalidPrice);
         }
         let key = DataKey::Service(service.clone());

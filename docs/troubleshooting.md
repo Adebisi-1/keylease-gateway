@@ -137,7 +137,7 @@ signature failures on `require_auth` are **not** `Error(Contract, #14)`.
 | 9 | `AlreadySettled` | `revoke`, `settle`, `extend_lease` | Escrow was already paid out; payouts cannot repeat and a settled lease cannot be extended |
 | 10 | `InvalidCalls` | `quote`, `create_lease`, `extend_lease`, `use_call` | Call count must be positive; use `--calls 25` or a positive `count`. For `extend_lease` this also means both `extra_calls` and `extra_duration` were zero, or `calls_limit` would overflow |
 | 11 | `InvalidDuration` | `create_lease`, `extend_lease` | Duration must be positive seconds; use `--duration 3600`. For `extend_lease` this also means `expires_at` would overflow |
-| 12 | `InvalidPrice` | `register_service` | `price_per_call` must be positive; provider must fix the registration |
+| 12 | `InvalidPrice` | `register_service` | `price_per_call` must be 1 to `MAX_PRICE_PER_CALL` (10^12 token units, 100,000 XLM per call on the native SAC); provider must fix the registration |
 | 13 | `InvalidAmount` | `quote`, `create_lease`, `extend_lease` | `price_per_call × calls` overflowed or produced an invalid amount; reduce the call count. For `extend_lease` this is the `extra_calls × price_per_call` top-up |
 | 14 | `Unauthorized` | `accept_admin` (no pending proposal), `set_service_active` (provider mismatch) | Use the correct account/role; a missing signature is a host auth error, not this code |
 | 15 | `InvalidConsumer` | `create_lease` | Consumer cannot be the contract's own address; pass a real Stellar account as `consumer` |

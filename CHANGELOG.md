@@ -50,6 +50,9 @@ packages and workspace remain at `0.1.0`.
   `Paused` while the contract is paused.
 - `set_gateway` rejects the admin's address with `SameAdminAndGateway`, the
   same separation of roles `init` enforces (#280).
+- `register_service` rejects a `price_per_call` above `MAX_PRICE_PER_CALL`
+  (10^12 token units) with `InvalidPrice`, so an extra zero fails loudly and
+  lease totals stay far inside `i128` (#275).
 
 ### Security
 
