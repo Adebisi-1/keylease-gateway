@@ -24,6 +24,9 @@ packages and workspace remain at `0.1.0`.
   `scripts/changelog-check.mjs`) requiring an added entry under
   `## [Unreleased]` for PRs with user-facing labels (`enhancement`, `bug`,
   `security`), with `skip-changelog`, docs-only, and non-behaviour chore exemptions.
+- `docs/migration.md`: step-by-step migration guide from static API keys to
+  KeyLease prepaid leases and `kls1` session tokens for providers, server-side
+  clients, and CLI/CI tooling.
 - `docs/troubleshooting.md`: exact CLI codes, token codes, contract traps and
   proxy 401/403 denials with the command or configuration change that fixes
   them.

@@ -32,7 +32,10 @@ packages/proxy           →  @keylease/proxy   lease-verifying reverse proxy
 
 **Deployed on Stellar Testnet:**
 [`CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC`](https://stellar.expert/explorer/testnet/contract/CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC)
-(see [Deployments](#deployments))
+(see [Deployments](#deployments)).
+
+Migrating an existing API from static API keys? See **[docs/migration.md](./docs/migration.md)**
+for provider and consumer checklists, token/lease comparison, and revocation cache timing.
 
 ---
 
@@ -1002,7 +1005,10 @@ keylease-gateway/
 │   └── proxy/                         # @keylease/proxy
 │       └── src/{index,server,verifier,quota,cache}.ts
 ├── docs/
+│   ├── architecture.md                # trust boundaries, threat model, verification sequence
+│   ├── migration.md                   # migrating from static API keys to KeyLease leases
 │   ├── runbook.md                     # operator runbook: startup, 5xx, quota, rotation
+│   ├── troubleshooting.md             # CLI, contract, and proxy error reference
 │   └── mainnet-readiness.md           # mainnet gates, solvency checks, drill, sign-off
 ├── deployments.json                   # testnet contract ids + tx hashes
 ├── .github/workflows/ci.yml           # TS: lint/build/tsc/test · Rust: cargo test + wasm
