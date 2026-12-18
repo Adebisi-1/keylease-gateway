@@ -1,8 +1,8 @@
 extern crate std;
 
 use crate::{
-    calculate_payout, Error, KeyleaseCore, KeyleaseCoreClient, Lease, CONTRACT_VERSION,
-    MAX_LEASE_DURATION, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
+    calculate_payout, validate_service_id, Error, KeyleaseCore, KeyleaseCoreClient, Lease,
+    CONTRACT_VERSION, MAX_LEASE_DURATION, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -62,6 +62,36 @@ fn register(h: &Harness) {
 
 fn balance(h: &Harness, who: &Address) -> i128 {
     TokenClient::new(&h.env, &h.token).balance(who)
+}
+
+fn next_test_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn assert_service_id_matches_rule(h: &Harness, candidate: &str) {
+    let bytes = candidate.as_bytes();
+    let expected = (MIN_SERVICE_LEN as usize..=MAX_SERVICE_LEN as usize).contains(&bytes.len())
+        && bytes.iter().all(|&byte| {
+            matches!(
+                byte,
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.'
+            )
+        });
+    let service = String::from_str(&h.env, candidate);
+
+    assert_eq!(
+        validate_service_id(&service).is_ok(),
+        expected,
+        "unexpected validation result for bytes {bytes:?}"
+    );
+
+    if expected {
+        h.client.register_service(&h.provider, &service, &100);
+        assert_eq!(h.client.get_service(&service).service, service);
+    }
 }
 
 #[test]
@@ -218,6 +248,45 @@ fn register_service_validates_service_id_length_and_charset() {
     // Valid: combination of allowed symbols
     let symbols = String::from_str(&h.env, "my_service-v1.0");
     assert!(h.client.try_register_service(&h.provider, &symbols, &100).is_ok());
+}
+
+#[test]
+fn service_id_validation_matches_rule_for_deterministic_inputs() {
+    let h = setup();
+    let mut state = 0x6a09_e667_f3bc_c909;
+
+    for _ in 0..64 {
+        let len = (next_test_random(&mut state) % (MAX_SERVICE_LEN as u64 + 17)) as usize;
+        let bytes: std::vec::Vec<u8> = (0..len)
+            .map(|_| (next_test_random(&mut state) as u8) & 0x7f)
+            .collect();
+        let candidate = core::str::from_utf8(&bytes).unwrap();
+        assert_service_id_matches_rule(&h, candidate);
+    }
+
+    let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+    for _ in 0..16 {
+        let len = 1 + (next_test_random(&mut state) % MAX_SERVICE_LEN as u64) as usize;
+        let candidate: std::string::String = (0..len)
+            .map(|_| allowed[(next_test_random(&mut state) as usize) % allowed.len()] as char)
+            .collect();
+        assert_service_id_matches_rule(&h, &candidate);
+    }
+
+    for len in [
+        0,
+        MIN_SERVICE_LEN as usize,
+        MAX_SERVICE_LEN as usize - 1,
+        MAX_SERVICE_LEN as usize,
+        MAX_SERVICE_LEN as usize + 1,
+    ] {
+        let candidate = "a".repeat(len);
+        assert_service_id_matches_rule(&h, &candidate);
+    }
+
+    for candidate in ["é", "雪", "🙂", "api\nservice", "api\0service", "\u{7f}"] {
+        assert_service_id_matches_rule(&h, candidate);
+    }
 }
 
 #[test]
