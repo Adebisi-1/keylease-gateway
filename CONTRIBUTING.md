@@ -353,62 +353,16 @@ CI tests the full TypeScript test suite across all supported LTS and current Nod
 
 All pull requests must pass across the full matrix. Caching for `pnpm` dependencies is segregated per Node version.
 
-### Check names
+## Dependency refresh pull requests
 
-Branch protection matches checks by **job** name. Each job in
-[`ci.yml`](./.github/workflows/ci.yml) reports one check:
+The **Dependency refresh** workflow (`.github/workflows/dependency-refresh.yml`) runs `pnpm update -r` on the first day of each month. It only updates packages inside the semver ranges already declared in `package.json` files. If `pnpm-lock.yaml` changes, it opens or updates a pull request titled `chore(deps): refresh pnpm dependencies`, with a table of the changed packages. If nothing changes, no pull request is created. Maintainers can also run it from the Actions tab with **Run workflow**.
 
-| Check | What it runs |
-| --- | --- |
-| `pnpm lockfile policy` | Rejects lockfiles from other package managers |
-| `lint · typecheck · test (Node 20)` | Lint, per-package build, proxy smoke test, typecheck and tests on Node 20 |
-| `lint · typecheck · test (Node 22)` | The same on Node 22 |
-| `lint · typecheck · test (Node 24)` | The same on Node 24 |
-| `proxy · benchmarks · trend` | Proxy benchmarks and their delta against the baseline |
-| `PR title · conventional commits` | Pull request title validation |
-| `contract · test · wasm` | `cargo fmt`, `clippy`, contract tests, wasm build and size budget |
-| `workflows · actionlint` | Workflow linting |
+To close or defer the pull request:
 
-Inside the `lint · typecheck · test` checks the build runs as one step per
-package, `Build @keylease/cli` then `Build @keylease/proxy`, so the failing
-step names the package whose `tsconfig.json` broke. `Typecheck (tsc --noEmit)`
-runs after both builds. The step names are not separate checks, so branch
-protection does not need to list them. To reproduce one package's build
-locally:
-
-```bash
-pnpm --filter @keylease/cli --fail-if-no-match build
-pnpm --filter @keylease/proxy --fail-if-no-match build   # needs the CLI build first
-```
-
-## Release dry runs
-
-The [Release workflow](./.github/workflows/release.yml) can be run by hand
-without publishing anything, to test release automation without cutting a tag.
-
-1. Open **Actions → Release → Run workflow**, pick the branch, keep
-   **dry_run** ticked (the default) and optionally enter the **tag** the notes
-   should be rendered for, such as `v0.2.0-rc.1`. From a terminal:
-
-   ```bash
-   gh workflow run release.yml --ref main -f dry_run=true -f tag=v0.2.0-rc.1
-   gh run watch
-   ```
-
-2. Read the run. A dry run still lints, builds, tests, packages the
-   tarballs, builds the contract wasm and both SBOMs, writes the checksums,
-   builds and scans the proxy image, and prints the computed release notes in
-   the `Show release notes` step log and in the run summary. The bundles stay
-   available as workflow artifacts for 7 days.
-3. A dry run skips everything that leaves the run: build provenance
-   attestations, keyless cosign signing (it writes to the public Sigstore
-   transparency log), the code scanning upload, the GHCR login and image push,
-   and creating the GitHub release. The workflow never creates a tag; a real
-   release only attaches assets to the pushed `v*` tag with
-   `gh release create --verify-tag`.
-
-Unticking **dry_run** is only accepted when the workflow is started on a tag
-ref. On any other ref the `checks` job fails before building anything.
+- **Close it** without merging if the update is not wanted now. The next monthly run starts a fresh pull request from the latest `main` when the lockfile changes again.
+- **Defer it** by leaving it open; nothing merges until a maintainer approves it. The next scheduled run updates the same branch and pull request instead of opening a duplicate.
+- **Defer a closed update** by running the workflow manually from the Actions tab when you want a fresh pull request.
+- **Skip one package** by closing the pull request. Keep the version range in `package.json` pinned if the package must stay on its current version.
 
 ## Code review routing (CODEOWNERS)
 
