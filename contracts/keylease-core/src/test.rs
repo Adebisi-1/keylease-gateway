@@ -7,7 +7,7 @@ use crate::{
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String, Vec as SVec,
+    Address, Env, String,
 };
 
 struct Harness {
@@ -205,7 +205,10 @@ fn register_service_validates_service_id_length_and_charset() {
     // Valid: 1 char
     let single = String::from_str(&h.env, "a");
     assert_eq!(single.len(), MIN_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &single, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &single, &100)
+        .is_ok());
 
     // Valid: exactly 64 chars
     let max_len = String::from_str(
@@ -213,11 +216,17 @@ fn register_service_validates_service_id_length_and_charset() {
         "abcdefghijklmnopqrstuvwxyz0123456789.ABCDEF-GHIJKLMNOP_QRSTUVWXY",
     );
     assert_eq!(max_len.len(), MAX_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &max_len, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &max_len, &100)
+        .is_ok());
 
     // Valid: combination of allowed symbols
     let symbols = String::from_str(&h.env, "my_service-v1.0");
-    assert!(h.client.try_register_service(&h.provider, &symbols, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &symbols, &100)
+        .is_ok());
 }
 
 #[test]
@@ -366,7 +375,12 @@ fn create_lease_rejects_overflowing_and_excessive_durations() {
     // Upper bound exceeded (MAX_LEASE_DURATION + 1)
     let err = h
         .client
-        .try_create_lease(&h.consumer, &service_id(&h.env), &10, &(MAX_LEASE_DURATION + 1))
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MAX_LEASE_DURATION + 1),
+        )
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidDuration);
 
@@ -616,7 +630,9 @@ fn revoke_refunds_unused_calls_immediately() {
     let before = balance(&h, &h.consumer);
     let lease = h.client.revoke(&id);
     assert_eq!(balance(&h, &h.consumer), before + 9_000);
-    assert_eq!(balance(&h, &h.client.address), 1_000);
+    // revoke pays the provider for the used call through calculate_payout.
+    assert_eq!(balance(&h, &h.provider), 1_000);
+    assert_eq!(balance(&h, &h.client.address), 0);
     assert_eq!(h.client.remaining_calls(&id), 0);
     assert!(lease.settled);
 

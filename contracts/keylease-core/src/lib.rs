@@ -46,6 +46,18 @@ const EXTEND_TO: u32 = DAY_IN_LEDGERS * 30;
 /// count) and stays well inside the per-transaction read budget.
 pub const MAX_CONSUMER_LEASES_PAGE: u32 = 50;
 
+/// Service ids are 1 to 64 bytes of `[A-Za-z0-9._-]`.
+pub const MIN_SERVICE_LEN: u32 = 1;
+pub const MAX_SERVICE_LEN: u32 = 64;
+/// Largest page `list_services` returns.
+pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
+/// Most calls one lease can buy (matches the CLI's `MAX_CALLS`).
+pub const MAX_CALLS: u32 = 1_000_000;
+/// Longest lease: one year in seconds.
+pub const MAX_LEASE_DURATION: u64 = 31_536_000;
+/// Most lease ids one `settle_many` call accepts.
+pub const MAX_SETTLE_BATCH: u32 = 50;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -68,6 +80,13 @@ pub enum Error {
     InvalidConsumer = 15,
     /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
     BatchTooLarge = 16,
+    /// Service id is empty, longer than `MAX_SERVICE_LEN` or has a byte
+    /// outside `[A-Za-z0-9._-]`.
+    InvalidService = 17,
+    /// `init` was called with the same address as admin and gateway.
+    SameAdminAndGateway = 18,
+    /// `create_lease` while the admin has paused new leases.
+    Paused = 19,
 }
 
 #[contracttype]
@@ -129,6 +148,34 @@ pub enum DataKey {
     /// One entry per lease keeps `create_lease` O(1) and page reads
     /// O(limit) no matter how many leases a consumer accumulates.
     ConsumerLease(Address, u32),
+    /// Registered service ids in registration order (`Vec<String>`).
+    ServiceList,
+}
+
+mod events {
+    use soroban_sdk::{Address, Env, Symbol};
+
+    /// First field of every payload emitted here, so indexers can tell
+    /// payload layouts apart.
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    pub fn emit_admin_proposed(env: &Env, admin: &Address, pending: &Address) {
+        env.events().publish(
+            (
+                Symbol::new(env, "admin_proposed"),
+                admin.clone(),
+                pending.clone(),
+            ),
+            (SCHEMA_VERSION, env.ledger().timestamp()),
+        );
+    }
+
+    pub fn emit_admin_changed(env: &Env, new_admin: &Address) {
+        env.events().publish(
+            (Symbol::new(env, "admin_changed"), new_admin.clone()),
+            (SCHEMA_VERSION, env.ledger().timestamp()),
+        );
+    }
 }
 
 /// Published by `upgrade`: topics `(contract_updated, admin)`, data
@@ -248,6 +295,23 @@ fn load_lease(env: &Env, lease_id: u64) -> Result<Lease, Error> {
 fn store_lease(env: &Env, lease: &Lease) {
     let key = DataKey::Lease(lease.id);
     env.storage().persistent().set(&key, lease);
+    bump_persistent_ttl(env, &key);
+}
+
+fn load_service_list(env: &Env) -> Vec<soroban_sdk::String> {
+    let key = DataKey::ServiceList;
+    match env.storage().persistent().get(&key) {
+        Some(list) => {
+            bump_persistent_ttl(env, &key);
+            list
+        }
+        None => Vec::new(env),
+    }
+}
+
+fn store_service_list(env: &Env, list: &Vec<soroban_sdk::String>) {
+    let key = DataKey::ServiceList;
+    env.storage().persistent().set(&key, list);
     bump_persistent_ttl(env, &key);
 }
 
@@ -419,11 +483,14 @@ impl KeyleaseCore {
             return Err(Error::InvalidPrice);
         }
         let key = DataKey::Service(service.clone());
-        if let Some(existing) = env.storage().persistent().get::<_, Service>(&key) {
+        let existing = env.storage().persistent().get::<_, Service>(&key);
+        if let Some(existing) = &existing {
             if existing.provider != provider {
                 return Err(Error::Unauthorized);
             }
         }
+        let is_new = existing.is_none();
+        let lease_count = existing.map_or(0, |s| s.lease_count);
         let stored = Service {
             provider: provider.clone(),
             service: service.clone(),
@@ -535,6 +602,9 @@ impl KeyleaseCore {
             .ok_or(Error::InvalidDuration)?;
 
         let mut config = load_config(&env)?;
+        if config.paused {
+            return Err(Error::Paused);
+        }
         let mut stored = load_service(&env, &service)?;
         if !stored.active {
             return Err(Error::ServiceInactive);
