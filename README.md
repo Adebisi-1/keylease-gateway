@@ -316,6 +316,19 @@ A negative percentage in the baseline column means slower throughput. Recalibrat
 
 ## CLI reference
 
+CLI invocations return the following process exit codes:
+
+| Exit code | Condition |
+| --- | --- |
+| `0` | Command completed successfully |
+| `1` | Command or runtime failure, including RPC failures, transaction failures, denials, and token verification failures |
+| `2` | Usage/configuration error, including unknown commands, missing or invalid options, and invalid `.keyleaserc.json` |
+| `130` | Execution interrupted by SIGINT (Ctrl+C) |
+
+The usage section in [CLI reference](#cli-reference) and `keylease help` list the
+supported commands and options. `--json` errors are written to stderr so stdout
+remains parseable; success JSON is written to stdout.
+
 | Command | Purpose |
 | --- | --- |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` max is 365 days |
@@ -696,7 +709,8 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `revoke_expired_lease(lease_id)` | consumer | Refunds unused calls on expired leases |
 | `settle(lease_id)` | – (permissionless) | After expiry/exhaustion: pays provider, refunds consumer |
 | `upgrade(new_wasm_hash)` | admin | Replace the contract wasm in place (same address, same storage); emits `contract_updated`. See [Upgrades](#upgrades) |
-| `get_lease(id)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy |
+| `get_lease(id)` · `get_leases(ids)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy. `get_leases` is capped at 50 IDs and preserves input order; a missing ID returns `LeaseNotFound` |
+| `service_count()` | – | Returns the number of distinct registered services, or zero before the first registration |
 | `get_consumer_leases(consumer, start, limit)` | – | One page (`Vec<u64>`) of the lease ids `consumer` created, oldest first. See [Consumer lease index](#consumer-lease-index) |
 | `version()` | – | Contract ABI version as a `String`, equal to the crate version in `Cargo.toml`; callable before `init` |
 
@@ -743,6 +757,17 @@ Storage is one persistent `ConsumerLeases(Address)` count plus one
 work and a page read touches at most 51 entries regardless of how many leases
 a consumer has. Both get the same TTL policy as leases (set on write, extended
 on read).
+
+#### Batch lease reads and service count
+
+- `get_leases(ids: Vec<u64>) -> Result<Vec<Lease>, Error>` reads at most
+  `MAX_GET_LEASES_BATCH` (**50**) IDs. The returned vector preserves input
+  order, and every successful read receives the same TTL bump as `get_lease`.
+  Empty input returns an empty vector. An over-limit batch returns
+  `BatchTooLarge`; an unknown ID returns `LeaseNotFound`.
+- `service_count() -> u32` is zero before registration and is incremented
+  only when `register_service` adds a new service ID. Re-registering an
+  existing service updates its price/status but does not increase the count.
 
 #### Upgrades
 

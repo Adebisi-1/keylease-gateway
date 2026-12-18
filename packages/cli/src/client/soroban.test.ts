@@ -445,6 +445,9 @@ describe('transaction envelope options', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
 describe('mapContractError', () => {
   it('maps error code 1 (AlreadyInitialized)', () => {
     const msg = mapContractError(1);

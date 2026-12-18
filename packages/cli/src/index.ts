@@ -647,7 +647,11 @@ export async function run(
 
 const entryPoint = process.argv[1];
 if (entryPoint !== undefined && import.meta.url === pathToFileURL(entryPoint).href) {
+  process.once('SIGINT', () => {
+    process.exit(130);
+  });
   void run(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
+}
 }

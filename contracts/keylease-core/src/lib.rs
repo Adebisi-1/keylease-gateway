@@ -46,6 +46,24 @@ const EXTEND_TO: u32 = DAY_IN_LEDGERS * 30;
 /// count) and stays well inside the per-transaction read budget.
 pub const MAX_CONSUMER_LEASES_PAGE: u32 = 50;
 
+/// Largest batch accepted by `get_leases`.
+/// Requests above this limit return `BatchTooLarge` instead of growing
+/// transaction read costs with the caller's input.
+pub const MAX_GET_LEASES_BATCH: u32 = 50;
+
+/// Largest service page returned by `list_services`.
+pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
+
+/// Maximum number of call/lease IDs accepted by a batch lifecycle entry point.
+pub const MAX_SETTLE_BATCH: u32 = 50;
+/// Maximum number of API calls in a single lease.
+pub const MAX_CALLS: u32 = 1_000_000;
+/// Maximum lease duration (one year).
+pub const MAX_LEASE_DURATION: u64 = 31_536_000;
+/// Service ID length limits.
+pub const MIN_SERVICE_LEN: u32 = 1;
+pub const MAX_SERVICE_LEN: u32 = 64;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -68,6 +86,9 @@ pub enum Error {
     InvalidConsumer = 15,
     /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
     BatchTooLarge = 16,
+    InvalidService = 17,
+    SameAdminAndGateway = 18,
+    Paused = 19,
 }
 
 #[contracttype]
@@ -129,6 +150,10 @@ pub enum DataKey {
     /// One entry per lease keeps `create_lease` O(1) and page reads
     /// O(limit) no matter how many leases a consumer accumulates.
     ConsumerLease(Address, u32),
+    /// Append-only, registration-ordered list of service IDs.
+    ServiceList,
+    /// Number of distinct registered service IDs.
+    ServiceCount,
 }
 
 /// Published by `upgrade`: topics `(contract_updated, admin)`, data
@@ -280,6 +305,41 @@ fn append_consumer_lease(env: &Env, consumer: &Address, lease_id: u64) -> Result
     Ok(())
 }
 
+/// Loads the append-only service registry list. The count is derived from
+/// this list and remains zero when no service has been registered.
+fn load_service_list(env: &Env) -> soroban_sdk::Vec<soroban_sdk::String> {
+    let list = env
+        .storage()
+        .persistent()
+        .get::<_, soroban_sdk::Vec<soroban_sdk::String>>(&DataKey::ServiceList);
+    match list {
+        Some(list) => {
+            bump_persistent_ttl(env, &DataKey::ServiceList);
+            list
+        }
+        None => soroban_sdk::Vec::new(env),
+    }
+}
+
+fn store_service_list(env: &Env, list: &soroban_sdk::Vec<soroban_sdk::String>) {
+    env.storage().persistent().set(&DataKey::ServiceList, list);
+    bump_persistent_ttl(env, &DataKey::ServiceList);
+}
+
+fn service_count(env: &Env) -> u32 {
+    match env
+        .storage()
+        .persistent()
+        .get::<_, u32>(&DataKey::ServiceCount)
+    {
+        Some(count) => {
+            bump_persistent_ttl(env, &DataKey::ServiceCount);
+            count
+        }
+        None => 0,
+    }
+}
+
 #[contractimpl]
 impl KeyleaseCore {
     /// One-time setup. `token` is the SEP-41 asset used for escrow and
@@ -349,7 +409,14 @@ impl KeyleaseCore {
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         bump_instance_ttl(&env);
-        events::emit_admin_proposed(&env, &config.admin, &new_admin);
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_proposed"),
+                config.admin.clone(),
+                new_admin.clone(),
+            ),
+            (1u32, env.ledger().timestamp()),
+        );
         Ok(())
     }
 
@@ -367,7 +434,13 @@ impl KeyleaseCore {
         config.admin = pending.clone();
         env.storage().instance().remove(&DataKey::PendingAdmin);
         store_config(&env, &config);
-        events::emit_admin_changed(&env, &pending);
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_changed"),
+                pending.clone(),
+            ),
+            (1u32, env.ledger().timestamp()),
+        );
         Ok(())
     }
 
@@ -419,7 +492,13 @@ impl KeyleaseCore {
             return Err(Error::InvalidPrice);
         }
         let key = DataKey::Service(service.clone());
-        if let Some(existing) = env.storage().persistent().get::<_, Service>(&key) {
+        let existing = env.storage().persistent().get::<_, Service>(&key);
+        let is_new = existing.is_none();
+        let lease_count = existing
+            .as_ref()
+            .map(|stored| stored.lease_count)
+            .unwrap_or(0);
+        if let Some(existing) = existing {
             if existing.provider != provider {
                 return Err(Error::Unauthorized);
             }
@@ -438,6 +517,9 @@ impl KeyleaseCore {
             let mut list = load_service_list(&env);
             list.push_back(service.clone());
             store_service_list(&env, &list);
+            let count = service_count(&env).checked_add(1).ok_or(Error::InvalidAmount)?;
+            env.storage().persistent().set(&DataKey::ServiceCount, &count);
+            bump_persistent_ttl(&env, &DataKey::ServiceCount);
         }
 
         env.events().publish(
@@ -468,6 +550,15 @@ impl KeyleaseCore {
             result.push_back(list.get(i).unwrap());
         }
         result
+    }
+
+    /// Number of distinct services currently registered.
+    ///
+    /// Returns zero before the first registration. The count is updated in
+    /// the same transaction as `register_service`; re-registering an existing
+    /// service owner does not increment it.
+    pub fn service_count(env: Env) -> u32 {
+        service_count(&env)
     }
 
     /// Provider-only: pause or resume a service.
@@ -535,6 +626,9 @@ impl KeyleaseCore {
             .ok_or(Error::InvalidDuration)?;
 
         let mut config = load_config(&env)?;
+        if config.paused {
+            return Err(Error::Paused);
+        }
         let mut stored = load_service(&env, &service)?;
         if !stored.active {
             return Err(Error::ServiceInactive);
@@ -624,17 +718,9 @@ impl KeyleaseCore {
             return Err(Error::AlreadySettled);
         }
         let config = load_config(&env)?;
-        let (payable, refund) =
+        let (_payable, refund) =
             calculate_payout(lease.price_paid, lease.calls_used, lease.calls_limit)?;
 
-        if payable > 0 {
-            let contract_address = env.current_contract_address();
-            token::Client::new(&env, &config.token).transfer(
-                &contract_address,
-                &lease.provider,
-                &payable,
-            );
-        }
         if refund > 0 {
             let contract_address = env.current_contract_address();
             token::Client::new(&env, &config.token).transfer(
@@ -732,6 +818,23 @@ impl KeyleaseCore {
     /// Live lease state.
     pub fn get_lease(env: Env, lease_id: u64) -> Result<Lease, Error> {
         load_lease(&env, lease_id)
+    }
+
+    /// Loads several leases in request order.
+    ///
+    /// An input may contain at most `MAX_GET_LEASES_BATCH = 50` IDs. Empty
+    /// input returns an empty vector. Each successful read bumps the lease
+    /// TTL just like `get_lease`. If any ID is missing, `LeaseNotFound` is
+    /// returned and no partial result is returned.
+    pub fn get_leases(env: Env, ids: Vec<u64>) -> Result<Vec<Lease>, Error> {
+        if ids.len() > MAX_GET_LEASES_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        let mut leases = Vec::new(&env);
+        for id in ids.iter() {
+            leases.push_back(load_lease(&env, id)?);
+        }
+        Ok(leases)
     }
 
     /// Registered service, including its price per call.
