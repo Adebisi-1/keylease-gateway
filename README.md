@@ -752,8 +752,10 @@ executable of this contract instance via the Soroban deployer
 balance, instance storage and every persistent entry are untouched. The wasm
 must already be uploaded (`stellar contract upload`), otherwise the host traps
 and nothing changes. The swap applies when the invocation succeeds, and
-`contract_updated` (topics `(contract_updated, admin)`, data `new_wasm_hash`)
-is published in the same invocation. Executable references are deliberately not
+`contract_updated` (topics `(contract_updated, admin)`, data a map
+`{ new_wasm_hash, previous_version }`, where `previous_version` is the
+`version()` of the code being replaced) is published in the same invocation.
+See the [runbook](./docs/runbook.md#6-watching-contract-upgrades). Executable references are deliberately not
 accepted. The risk model is in [SECURITY.md](./SECURITY.md#contract-upgrades).
 
 **Migration note (0.2.0 → 0.3.0).** 0.3.0 is additive: it adds the `upgrade`

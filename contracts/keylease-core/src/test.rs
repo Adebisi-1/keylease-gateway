@@ -1559,10 +1559,22 @@ mod upgrade {
     }
 
     #[test]
-    fn upgrade_emits_contract_updated_with_the_new_hash() {
+    fn upgrade_emits_contract_updated_with_the_new_hash_and_previous_version() {
+        use soroban_sdk::{Map, Val};
+
         let h = setup();
         let new_hash = h.env.upload(KeyleaseCore);
         h.client.upgrade(&new_hash);
+
+        let mut data: Map<Symbol, Val> = Map::new(&h.env);
+        data.set(
+            Symbol::new(&h.env, "new_wasm_hash"),
+            new_hash.clone().into_val(&h.env),
+        );
+        data.set(
+            Symbol::new(&h.env, "previous_version"),
+            String::from_str(&h.env, CONTRACT_VERSION).into_val(&h.env),
+        );
         assert_eq!(
             h.env.events().all(),
             SVec::from_array(
@@ -1576,7 +1588,7 @@ mod upgrade {
                             h.admin.clone().into_val(&h.env),
                         ],
                     ),
-                    new_hash.into_val(&h.env),
+                    data.into_val(&h.env),
                 )],
             ),
         );

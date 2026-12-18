@@ -191,14 +191,18 @@ mod events {
     }
 }
 
-/// Published by `upgrade`: topics `(contract_updated, admin)`, data
-/// `new_wasm_hash`. Same wire shape as the other events in this contract.
-#[contractevent(topics = ["contract_updated"], data_format = "single-value")]
+/// Published by `upgrade`: topics `(contract_updated, admin)`, data a map
+/// `{ new_wasm_hash, previous_version }`. `previous_version` is the
+/// `CONTRACT_VERSION` of the code that ran the upgrade, so an indexer can
+/// tell which version it was indexing before the swap; the new version is
+/// `version()` on the new code.
+#[contractevent(topics = ["contract_updated"], data_format = "map")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContractUpdated {
     #[topic]
     pub admin: Address,
     pub new_wasm_hash: BytesN<32>,
+    pub previous_version: soroban_sdk::String,
 }
 
 /// Split escrow between consumed and unused calls.
@@ -462,8 +466,9 @@ impl KeyleaseCore {
     /// changes. The new wasm must already be uploaded to the ledger, otherwise
     /// the host traps and nothing changes. The swap takes effect once this
     /// invocation completes successfully, so the `contract_updated` event
-    /// (`(contract_updated, admin)` topics, `new_wasm_hash` data) is only ever
-    /// observed for an upgrade that actually happened.
+    /// (`(contract_updated, admin)` topics, `{ new_wasm_hash,
+    /// previous_version }` data) is only ever observed for an upgrade that
+    /// actually happened.
     ///
     /// Only a plain wasm hash is accepted: executable references are not, so
     /// an upgrade can never hand control of the code to another account.
@@ -475,6 +480,7 @@ impl KeyleaseCore {
         ContractUpdated {
             admin: config.admin,
             new_wasm_hash,
+            previous_version: soroban_sdk::String::from_str(&env, CONTRACT_VERSION),
         }
         .publish(&env);
         Ok(())

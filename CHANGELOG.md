@@ -40,6 +40,10 @@ packages and workspace remain at `0.1.0`.
   this change.
 - `docs/troubleshooting.md` now lists `extend_lease` among the raising entry
   points for contract codes 2, 3, 5, 6, 7, 9, 10, 11 and 13.
+- `contract_updated` now publishes a map `{ new_wasm_hash, previous_version }`
+  instead of the bare hash, so indexers can tell which contract version they
+  were indexing before an upgrade. Topics are unchanged. The event is new in
+  this unreleased `0.3.0`, so no released version used the old shape (#281).
 
 ### Fixed
 
