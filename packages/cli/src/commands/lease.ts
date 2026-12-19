@@ -472,9 +472,6 @@ export function parseConsumerSecret(secret: string): Keypair {
   }
 }
 
-function defaultCreateClient(
-  args: AcquireArgs,
-): Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'> {
 function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
@@ -589,6 +586,7 @@ export async function acquireCommand(
     quotedPricePaid % args.calls !== 0
   ) {
     throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
+  }
   const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
 
   if (args.dryRun) {
