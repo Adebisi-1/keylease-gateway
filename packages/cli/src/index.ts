@@ -72,6 +72,7 @@ import {
 import { CliError } from './errors.js';
 import { renderError } from './error-renderer.js';
 import { createDebugLogger, elapsedMs, noopLogger, redactUrl, type Logger } from './logger.js';
+import { validateServiceId, TransactionInterruptedError } from './client/soroban.js';
 
 export { CliError, redactToken } from './errors.js';
 
@@ -79,7 +80,7 @@ export const MAX_CALLS = 1_000_000;
 export const MAX_DURATION = 31_536_000;
 
 export const CLI_NAME = 'keylease';
-export const CLI_VERSION = '0.1.0';
+export const CLI_VERSION = (await import('../package.json', { with: { type: 'json' } })).default.version as string;
 
 /** Maximum lease duration in seconds (365 days). */
 export const MAX_DURATION_SECONDS = 365 * 24 * 60 * 60;
@@ -493,6 +494,22 @@ function serviceFrom(values: ParsedOptions, options: ParseOptions): string {
 }
 
 /**
+ * Validates `--service` against the contract's documented length and charset
+ * rules before any RPC or signing work is attempted. Mirrors
+ * `validate_service_id` in keylease-core: 1-64 ASCII letters, digits, `-`,
+ * `_` or `.`, with no whitespace. Values are never trimmed.
+ */
+function requireValidService(service: string | undefined): void {
+  if (service === undefined || service.length === 0) return;
+  try {
+    validateServiceId(service);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new CliError(`--service: ${message}`, 'invalid_option');
+  }
+}
+
+/**
  * Turns a raw argv slice into a typed invocation. Pure and side-effect free so
  * CLI parameter parsing can be unit tested directly.
  */
@@ -537,7 +554,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       }
       const args: AcquireArgs = {
         ...transactionArgs(values),
-        service: serviceFrom(values, options),
+        service,
         calls,
         duration,
         secret,
@@ -570,7 +587,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         command: 'quote',
         args: {
           ...networkArgs(values),
-          service: requireString(values, 'service'),
+          service,
           calls: requirePositiveInt(values, 'calls'),
           all: false,
           json: values.json === true,
@@ -580,11 +597,13 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     case 'env': {
       ensureNoPositionals(positionals);
       const unset = values.unset === true;
+      // --unset removes every KeyLease-managed key, so no service is needed.
+      const service = unset
+        ? (optionalString(values, 'service') ?? options.defaultService ?? '')
+        : serviceFrom(values, options);
+      if (service) requireValidService(service);
       const args: EnvArgs = {
-        // --unset removes every KeyLease-managed key, so no service is needed.
-        service: unset
-          ? (optionalString(values, 'service') ?? options.defaultService ?? '')
-          : serviceFrom(values, options),
+        service,
         file: optionalString(values, 'file') ?? '.env',
         json: values.json === true,
         ...(values.quiet === true ? { quiet: true } : {}),
@@ -770,6 +789,34 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
   }
 }
 
+/** Maximum width (in columns) for wrapped help text. */
+export const WRAP_WIDTH = 80;
+
+/**
+ * Pure wrapping helper with a configurable width.
+ *
+ * Splits `text` on whitespace (spaces and tabs) and rebuilds it into lines no
+ * longer than `width` columns. Long tokens (e.g. long flag names) are never
+ * split in the middle, so a single token longer than `width` may still emit an
+ * overlong line rather than break a flag.
+ */
+export function wrapLines(text: string, width: number = WRAP_WIDTH): string[] {
+  const lines: string[] = [];
+  let current = '';
+  for (const word of text.split(/\s+/)) {
+    if (word.length === 0) continue;
+    const next = current ? `${current} ${word}` : word;
+    if (next.length <= width) {
+      current = next;
+    } else {
+      if (current !== '') lines.push(current);
+      current = word;
+    }
+  }
+  if (current !== '') lines.push(current);
+  return lines;
+}
+
 export function renderHelp(): string {
   return `${CLI_NAME} ${CLI_VERSION} - Soroban lease manager for KeyLease gateways
 
@@ -840,6 +887,103 @@ Configuration:
   defaultService. Precedence: flag > KEYLEASE_* environment > file > default.
 `;
 }
+
+const OPTIONS: readonly OptionRow[] = [
+  {
+    flag: '--service <id>',
+    description:
+      'Service identifier the lease is scoped to (default: .keyleaserc.json); --service, --secret, --rpc and --contract reject empty values as missing',
+  },
+  {
+    flag: '--calls <count>',
+    description: 'Number of API calls the lease authorises',
+  },
+  {
+    flag: '--duration <secs>',
+    description: `Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)`,
+  },
+  {
+    flag: '--secret <key>',
+    description: 'Stellar secret seed (S...) of the consumer account',
+  },
+  {
+    flag: '--lease <id>',
+    description: 'On-chain lease id (repeatable or comma-separated for settle/revoke)',
+  },
+  {
+    flag: '--fee <stroops>',
+    description: 'Transaction inclusion fee in stroops (positive integer)',
+  },
+  {
+    flag: '--timeout <seconds>',
+    description: 'Transaction envelope timeout (positive integer; default: 60)',
+  },
+  {
+    flag: '--dry-run',
+    description: 'Quote the price of --calls without signing or submitting',
+  },
+  {
+    flag: '--lease <id>',
+    description: 'On-chain lease id (decimal u64)',
+  },
+  {
+    flag: '--token <token>',
+    description: 'Session bearer token to verify offline',
+  },
+  {
+    flag: '--check-chain',
+    description: 'Check the token\'s current lease over Soroban RPC',
+  },
+  {
+    flag: '--all',
+    description: 'Summarise usage of every stored unexpired lease (for "status")',
+  },
+  {
+    flag: '--file <path>',
+    description: 'Target env file for "env" (default: .env)',
+  },
+  {
+    flag: '--unset',
+    description: 'Remove the KeyLease session keys from the env file (for "env")',
+  },
+  {
+    flag: '--network <name>',
+    description: 'testnet | mainnet | local (default: testnet)',
+  },
+  {
+    flag: '--rpc <url>',
+    description: 'Soroban RPC endpoint override',
+  },
+  {
+    flag: '--contract <id>',
+    description: 'keylease-core contract id override',
+  },
+  {
+    flag: '--prune',
+    description: 'Remove expired sessions (for "sessions")',
+  },
+  {
+    flag: '--json',
+    description: 'Machine-readable JSON output',
+  },
+  {
+    flag: '--quiet',
+    description: 'Suppress human-readable success output (errors still go to stderr)',
+  },
+  {
+    flag: '--verbose',
+    description: 'Print debug diagnostics (network, RPC calls, polling) to stderr',
+  },
+  {
+    flag: '-h, --help',
+    description: 'Show this help',
+  },
+];
+
+const FLAG_WIDTH = Math.max(...OPTIONS.map(({ flag }) => flag.length));
+// 2-space indent + flag column + 1 gap space before the description.
+const OPTION_DESCRIPTION_START = FLAG_WIDTH + 3;
+const OPTION_DESCRIPTION_WIDTH = WRAP_WIDTH - OPTION_DESCRIPTION_START;
 
 export const consoleIo: CliIo = {
   out(line = ''): void {
@@ -1007,6 +1151,12 @@ export async function run(
     if (error instanceof CliError) {
       renderError(error, io, json);
       return error.exitCode;
+    }
+    if (error instanceof TransactionInterruptedError) {
+      io.err(
+        `Transaction ${error.hash} was interrupted; check an explorer for its status`,
+      );
+      return 130;
     }
     renderError(error, io, json);
     return 1;
