@@ -28,7 +28,14 @@ import {
   type UseCallArgs,
   type UseCallDeps,
 } from './commands/lifecycle.js';
-import { whoamiCommand, type WhoamiArgs, type WhoamiDeps } from './commands/config.js';
+import {
+  configCommand,
+  whoamiCommand,
+  type ConfigArgs,
+  type ConfigCommandDeps,
+  type WhoamiArgs,
+  type WhoamiDeps,
+} from './commands/config.js';
 import {
   exportSessionsCommand,
   importSessionsCommand,
@@ -103,6 +110,7 @@ export type CommandName =
   | 'use-call'
   | 'release'
   | 'whoami'
+  | 'config'
   | 'sessions'
   | 'completions'
   | 'doctor';
@@ -119,6 +127,7 @@ export type Invocation =
   | { command: 'use-call'; args: UseCallArgs }
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
+  | { command: 'config'; args: ConfigArgs }
   | { command: 'sessions'; args: SessionsArgs }
   | { command: 'doctor'; args: DoctorArgs }
   | { command: 'completions'; args: CompletionsArgs };
@@ -133,6 +142,7 @@ export interface RunDeps {
   'use-call'?: UseCallDeps;
   release?: unknown;
   whoami?: WhoamiDeps;
+  configCommand?: ConfigCommandDeps;
   sessions?: SessionsDeps;
   doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
@@ -176,6 +186,9 @@ const OPTION_SPEC = {
   quiet: { type: 'boolean' },
   all: { type: 'boolean' },
   unset: { type: 'boolean' },
+  export: { type: 'boolean' },
+  yes: { type: 'boolean' },
+  force: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -246,6 +259,7 @@ const KNOWN_COMMANDS = [
   'use-call',
   'release',
   'whoami',
+  'config',
   'sessions',
   'doctor',
   'completions',
@@ -608,6 +622,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         json: values.json === true,
         ...(values.quiet === true ? { quiet: true } : {}),
         ...(unset ? { unset: true } : {}),
+        ...(values.export === true ? { export: true } : {}),
       };
       return { command: 'env', args };
     }
@@ -646,6 +661,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireLeaseIds(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(values.yes === true ? { yes: true } : {}),
         },
       };
     }
@@ -658,6 +674,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireLeaseIds(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(values.yes === true ? { yes: true } : {}),
         },
       };
     }
@@ -696,6 +713,52 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           json: values.json === true,
         },
       };
+    }
+    case 'config': {
+      const action = positionals[0];
+      if (action === undefined) {
+        throw new CliError(
+          'config requires a subcommand (supported: show, init)',
+          'missing_option',
+        );
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      if (action === 'show') {
+        if (values.force === true) {
+          throw new CliError('--force is only valid with "config init"', 'invalid_option');
+        }
+        return {
+          command: 'config',
+          args: {
+            action: 'show',
+            ...networkArgs(values),
+            service: optionalString(values, 'service'),
+            json: values.json === true,
+            force: false,
+          },
+        };
+      }
+      if (action === 'init') {
+        if (values.json === true) {
+          throw new CliError('--json is only valid with "config show"', 'invalid_option');
+        }
+        return {
+          command: 'config',
+          args: {
+            action: 'init',
+            ...networkArgs(values),
+            service: optionalString(values, 'service'),
+            json: false,
+            force: values.force === true,
+          },
+        };
+      }
+      throw new CliError(
+        `unknown config subcommand "${action}" (expected show or init)`,
+        'unknown_command',
+      );
     }
     case 'sessions': {
       ensureNoPositionals(positionals);
@@ -825,11 +888,13 @@ Usage:
   ${CLI_NAME} quote   (--service <id> --calls <count> | --all [--calls <count>])
   ${CLI_NAME} env     --service <id> [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
-  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
-  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
+  ${CLI_NAME} config  show [--json]
+  ${CLI_NAME} config  init [--force]
   ${CLI_NAME} sessions [--prune] [--json]
   ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
   ${CLI_NAME} completions <shell>
@@ -844,6 +909,7 @@ Commands:
   use-call    Commit served calls on chain as the registered gateway
   release     Release an expired lease to claim the consumer refund
   whoami      Show the resolved network, contract, consumer key and stored leases
+  config      Show resolved configuration or write a starter .keyleaserc.json
   sessions    List locally stored leases or prune expired entries
   doctor      Check config, session store, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
@@ -1061,6 +1127,9 @@ export async function run(
   const io: CliIo = quiet && !json ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
 
   let invocation: Invocation;
+  let environment: Record<string, string | undefined> = deps.environment ?? process.env;
+  let configFile: KeyleaseConfigFile | undefined = deps.config;
+  let explicitFlags: InvocationFlags = {};
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
@@ -1135,6 +1204,14 @@ export async function run(
         );
       case 'whoami':
         return await whoamiCommand(invocation.args, io, deps.whoami);
+      case 'config':
+        return await configCommand(invocation.args, io, {
+          ...deps.configCommand,
+          environment,
+          file: configFile,
+          flags: explicitFlags,
+          cwd: deps.cwd,
+        });
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
       case 'doctor':

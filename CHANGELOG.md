@@ -54,6 +54,18 @@ packages and workspace remain at `0.1.0`.
   `lease_extended` event.
 - Contract and troubleshooting documentation for the new entry point. The CLI
   has no `extend` command yet; call the contract directly.
+- `keylease env --export` writes `export KEY=value` assignments, and rewrites
+  managed entries with an `export` prefix consistently; `--unset` removes both
+  forms.
+- `keylease config show [--json]` prints each resolved setting with the layer
+  that supplied it (flag, environment, file or default) and never prints
+  unrelated environment values.
+- `keylease config init [--force]` writes a validated starter
+  `.keyleaserc.json` containing only non-default keys and refuses to overwrite
+  an existing file without `--force`.
+- `keylease settle` and `keylease revoke` ask for confirmation on interactive
+  terminals, showing the action, lease id and service; `--yes` skips the prompt
+  for scripted runs.
 
 ### Changed
 

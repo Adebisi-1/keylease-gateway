@@ -48,6 +48,9 @@ own CLI error code are listed under [Mapped by the CLI](#mapped-by-the-cli).
 | 14 | `Unauthorized` | The caller is not allowed to make this change | A provider changing a service it does not own, or `accept_admin` with no pending handover | Sign with the account that owns the service or role. A missing signature is a host auth error, not this code |
 | 15 | `InvalidConsumer` | The consumer is the contract's own address | `create_lease` with the contract id as consumer | Pass a real Stellar account as the consumer |
 | 16 | `BatchTooLarge` | Too many lease ids in one batch | `settle_many` with more than `MAX_SETTLE_BATCH` (50) ids | Split the ids into batches of at most 50 |
+| 17 | `InvalidService` | The service id is not valid | Empty, longer than 64 bytes, or a byte outside `[A-Za-z0-9._-]` | Use 1–64 letters, digits, `.`, `_` or `-` |
+| 18 | `SameAdminAndGateway` | The gateway is the admin address | `init` or `set_gateway` passed the admin's address as the gateway | Use a distinct gateway account |
+| 19 | `Paused` | New leases are paused | The admin paused `create_lease` | Ask the admin to unpause, or wait until new leases are allowed |
 
 | 17 | `InvalidService` | The service id is not valid | Empty or malformed service id | Use a service id matching the documented service-id grammar |
 | 18 | `SameAdminAndGateway` | Admin and gateway must differ | `init` given the same address for both roles | Provide distinct admin and gateway accounts |
@@ -73,6 +76,9 @@ own CLI error code are listed under [Mapped by the CLI](#mapped-by-the-cli).
 | 14 | Operation not authorized | You do not have permission for this operation. Check that you are using the correct account. |
 | 15 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 | 16 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 17 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 19 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 
 | 17 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 | 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
