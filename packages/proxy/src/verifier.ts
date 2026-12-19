@@ -28,8 +28,11 @@ export interface LeaseStateProvider {
 
 export type FailureReason =
   | 'missing_token'
+  | 'invalid_authorization'
   | 'invalid_token'
   | 'token_expired'
+  | 'token_lifetime_exceeded'
+  | 'token_lease_mismatch'
   | 'lease_not_found'
   | 'verification_unavailable'
   | 'lease_inactive'
@@ -66,6 +69,8 @@ export interface VerifierOptions {
   maxCacheEntries?: number;
   /** Clock in milliseconds. Defaults to `Date.now`. */
   clock?: () => number;
+  /** Allowed future drift for token `iat`, in seconds. Defaults to 60. */
+  clockSkewSeconds?: number;
   /** Cap on tracked local counters. Defaults to 10 000. */
   maxCounters?: number;
   /**
@@ -91,14 +96,15 @@ export interface VerifierStats {
   counters: number;
 }
 
-const BEARER_PATTERN = /^Bearer[ \t]+(.+)$/i;
+const BEARER_PATTERN = /^Bearer[ \t]+([^,\s]+)$/i;
+export const MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 60 * 60;
+export const DEFAULT_CLOCK_SKEW_SECONDS = 60;
 
 /** Extracts the raw token from an `Authorization` header value. */
 export function extractBearerToken(header: string | undefined | null): string | null {
   if (typeof header !== 'string') return null;
   const match = BEARER_PATTERN.exec(header.trim());
-  const token = match?.[1]?.trim();
-  return token && token.length > 0 ? token : null;
+  return match?.[1] ?? null;
 }
 
 function nowSeconds(clock: () => number): number {
@@ -123,6 +129,7 @@ export class LeaseVerifier {
   readonly serviceId?: string | undefined;
   readonly rateLimitPerMinute: number;
   private readonly clock: () => number;
+  private readonly clockSkewSeconds: number;
   private readonly maxCounters: number;
   private readonly quotaSink: QuotaSink | undefined;
   private readonly calls = new Map<string, number>();
@@ -151,6 +158,7 @@ export class LeaseVerifier {
         clock: options.clock ?? Date.now,
       });
     this.clock = options.clock ?? Date.now;
+    this.clockSkewSeconds = options.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
     this.maxCounters = options.maxCounters ?? 10_000;
     this.quotaSink = options.quotaSink;
   }
@@ -162,14 +170,14 @@ export class LeaseVerifier {
   async verifyAuthorization(header: string | undefined | null): Promise<VerificationResult> {
     const token = extractBearerToken(header);
     if (token === null) {
-      const hasHeader = typeof header === 'string' && header.trim().length > 0;
+      const missing = header === undefined || header === null;
       return {
         ok: false,
         status: 401,
-        reason: hasHeader ? 'invalid_token' : 'missing_token',
-        message: hasHeader
-          ? 'authorization header must use the Bearer scheme'
-          : 'missing Authorization: Bearer <lease_token> header',
+        reason: missing ? 'missing_token' : 'invalid_authorization',
+        message: missing
+          ? 'missing Authorization: Bearer <lease_token> header'
+          : 'authorization header must contain exactly one Bearer token',
       };
     }
     return this.verify(token);
@@ -179,7 +187,10 @@ export class LeaseVerifier {
   async verify(token: string): Promise<VerificationResult> {
     let payload: SessionTokenPayload;
     try {
-      payload = verifySessionToken(token, { now: nowSeconds(this.clock) });
+      payload = verifySessionToken(token, {
+        now: nowSeconds(this.clock),
+        maxClockSkewSeconds: this.clockSkewSeconds,
+      });
     } catch (error) {
       if (error instanceof TokenVerificationError) {
         const expired = error.code === 'token_expired' || error.code === 'token_not_yet_valid';
@@ -187,10 +198,32 @@ export class LeaseVerifier {
           ok: false,
           status: 401,
           reason: expired ? 'token_expired' : 'invalid_token',
-          message: error.message,
+          message:
+            error.code === 'token_not_yet_valid'
+              ? 'session token issued-at is in the future beyond allowed clock skew'
+              : error.message,
         };
       }
       throw error;
+    }
+
+    if (payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SECONDS) {
+      return {
+        ok: false,
+        status: 401,
+        reason: 'token_lifetime_exceeded',
+        message: `token lifetime exceeds the maximum of ${MAX_TOKEN_LIFETIME_SECONDS} seconds`,
+      };
+    }
+
+    const nowSec = nowSeconds(this.clock);
+    if (payload.iat > nowSec + this.clockSkewSeconds) {
+      return {
+        ok: false,
+        status: 401,
+        reason: 'token_expired',
+        message: 'session token issued-at is in the future beyond allowed clock skew',
+      };
     }
 
     let lease: LeaseState;
@@ -244,6 +277,15 @@ export class LeaseVerifier {
         status: 403,
         reason: 'lease_expired',
         message: 'lease has expired',
+      };
+    }
+
+    if (payload.exp !== lease.expiresAt) {
+      return {
+        ok: false,
+        status: 403,
+        reason: 'token_lease_mismatch',
+        message: 'token expiry does not match the lease expiry',
       };
     }
 

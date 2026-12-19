@@ -804,6 +804,32 @@ an aborted connection). Nothing is refunded.
 
 ---
 
+## 6. Watching contract upgrades
+
+`upgrade(new_wasm_hash)` swaps the contract's code in place and publishes one
+`contract_updated` event in the same invocation:
+
+| Part | Value |
+| --- | --- |
+| Topics | `(contract_updated, admin)`: the event name and the admin that signed |
+| Data | map `{ new_wasm_hash: BytesN<32>, previous_version: String }` |
+
+`previous_version` is the contract version (`version()`, the crate version)
+of the code that ran the upgrade, so an indexer knows which version it was
+reading before the swap. The new code's version is whatever `version()`
+returns after the event. Before KeyLease 0.3.0 was finished the data was the
+bare `new_wasm_hash`; an indexer written against that shape must read the map.
+
+After an upgrade:
+
+1. Read the event and check that `new_wasm_hash` is the hash you uploaded and
+   `previous_version` is the version you expected to replace.
+2. Run `version` (1.2) and confirm the proxy still starts against the new code.
+3. Treat a `contract_updated` event nobody announced as a compromised admin
+   key (see [SECURITY.md](../SECURITY.md#contract-upgrades)).
+
+---
+
 ## Appendix: configuration reference
 
 | Variable | Required | Default | Operational note |
@@ -817,7 +843,7 @@ an aborted connection). Nothing is refunded.
 | `KEYLEASE_QUOTA_FLUSH_MS` | no | `10000` | Periodic commit interval |
 | `KEYLEASE_CACHE_TTL_MS` | no | `30000` | Lease-state cache; also bounds `Retry-After` (≤ 30 s) and RPC outage tolerance |
 | `KEYLEASE_MAX_BODY_BYTES` | no | `33554432` | 32 MiB; hard ceiling 1 GiB |
-| `KEYLEASE_TRUST_PROXY` | no | `false` | Required behind a load balancer for correct `x-forwarded-*` |
+| `KEYLEASE_TRUST_PROXY` | no | `false` | Required behind a load balancer for correct `x-forwarded-*`; use an explicit IP/CIDR list (§6.3) |
 | `KEYLEASE_MAX_INFLIGHT` | no | `1024` | Excess gets `503 overloaded`; `0` disables |
 | `KEYLEASE_FORWARD_AUTH` | no | `false` | Forward the caller's bearer token upstream |
 | `KEYLEASE_METRICS_ENABLED` | no | `false` | `/metrics` |

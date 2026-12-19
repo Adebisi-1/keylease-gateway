@@ -32,7 +32,10 @@ packages/proxy           →  @keylease/proxy   lease-verifying reverse proxy
 
 **Deployed on Stellar Testnet:**
 [`CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC`](https://stellar.expert/explorer/testnet/contract/CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC)
-(see [Deployments](#deployments))
+(see [Deployments](#deployments)).
+
+Migrating an existing API from static API keys? See **[docs/migration.md](./docs/migration.md)**
+for provider and consumer checklists, token/lease comparison, and revocation cache timing.
 
 ---
 
@@ -75,6 +78,10 @@ packages/proxy           →  @keylease/proxy   lease-verifying reverse proxy
 The sequence of these steps, the trust boundaries between client, proxy,
 RPC, contract and SAC token, and the attacker model are documented in
 **[docs/architecture.md](./docs/architecture.md)**.
+
+For proxy operator details on verification caching (cached outcomes/TTLs,
+single-flight/error behavior, and revocation staleness window), see
+**[Proxy verification cache and revocation latency](./docs/architecture.md#proxy-verification-cache-and-revocation-latency)**.
 
 ### Why it is shaped this way
 
@@ -286,6 +293,23 @@ docker run --rm -p 8080:8080 \
 ```
 
 The container listens on port `8080`; `GET /healthz` is its liveness check.
+The container listens on port `8080` and exposes `GET /healthz` for
+readiness checks. Set `KEYLEASE_GATEWAY_SECRET` only on instances that should
+commit batched `use_call` quota updates on chain.
+
+The proxy serves plain HTTP. To expose it publicly, terminate TLS in nginx and
+set `KEYLEASE_TRUST_PROXY` to nginx's address only. The runbook has a complete
+server block, the headers to set and clear, and how to verify that
+`X-Forwarded-For` cannot be spoofed: [Running behind nginx](docs/runbook.md#6-running-behind-nginx).
+
+# 5. call through it
+curl -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" http://localhost:8080/v1/weather
+#   < x-keylease-lease-id: 2
+#   < x-keylease-calls-remaining: 24
+
+# 6. settle the lease after it expires (pays provider, refunds the rest)
+node packages/cli/dist/index.js settle --lease 2 --secret "$STELLAR_SECRET"
+```
 
 ### Record the demo
 
@@ -360,17 +384,32 @@ A negative percentage in the baseline column means slower throughput. Recalibrat
 
 ## CLI reference
 
+CLI invocations return the following process exit codes:
+
+| Exit code | Condition |
+| --- | --- |
+| `0` | Command completed successfully |
+| `1` | Command or runtime failure, including RPC failures, transaction failures, denials, and token verification failures |
+| `2` | Usage/configuration error, including unknown commands, missing or invalid options, and invalid `.keyleaserc.json` |
+| `130` | Execution interrupted by SIGINT (Ctrl+C) |
+
+The usage section in [CLI reference](#cli-reference) and `keylease help` list the
+supported commands and options. `--json` errors are written to stderr so stdout
+remains parseable; success JSON is written to stdout.
+
 | Command | Purpose |
 | --- | --- |
-| `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` max is 365 days |
-| `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session; `--duration` max is 365 days |
+| `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` is 60 seconds to 365 days |
+| `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session; `--duration` is 60 seconds to 365 days |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token |
 | `keylease env --service <id> [--file .env] [--lease <id>]` | Writes the temporary keys of an acquired lease into a local `.env`. Selects newest unexpired lease by default, or explicit lease via `--lease <id>` |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session |
 | `keylease env --service <id> [--file .env]` | Writes the temporary keys of an acquired lease into a local `.env` |
+| `keylease env --unset [--file .env]` | Removes the KeyLease session keys (`KEYLEASE_SESSION_TOKEN`, `KEYLEASE_LEASE_ID`, `KEYLEASE_SERVICE`, …) from the `.env`, keeping every other line |
 | `keylease status --lease <id>` | Reads live lease state by simulating `get_lease` |
 | `keylease status --token <token>` | Verifies a session token offline |
 | `keylease status --token <token> --check-chain [--json]` | Also checks the referenced lease's on-chain active state, consumer, and remaining quota |
+| `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
 | `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |
@@ -399,6 +438,13 @@ real failure, or 0 if all leases succeeded or were already settled.
 Common flags: `--network testnet|mainnet|local`, `--rpc <url>`,
 `--contract <id>`, `--json` (machine-readable output), `--dry-run`
 (`acquire` only).
+
+`--verbose` (global, accepted before or after the command) prints `debug:`
+lines to **stderr**: the resolved network, RPC URL origin and contract, each
+RPC method with its duration, and every transaction-polling attempt. stdout is
+unchanged, so `--json` output stays parseable. Secret seeds are never logged,
+session tokens are redacted, and RPC URLs are reduced to their origin so API
+keys in the path or query string are not printed.
 
 #### Error responses with `--json`
 
@@ -614,6 +660,14 @@ KEYLEASE_LEASE_ID=...
 This ensures that stale or duplicate exported tokens cannot accidentally shadow
 the active lease credentials in shells that process both lines.
 
+To clean up after a lease expires, run `keylease env --unset [--file .env]`. It
+removes every key `keylease env` writes (`KEYLEASE_SERVICE`, `KEYLEASE_LEASE_ID`,
+`KEYLEASE_CONSUMER`, `KEYLEASE_SESSION_TOKEN`, `KEYLEASE_CALLS_LIMIT`,
+`KEYLEASE_ISSUED_AT`, `KEYLEASE_EXPIRES_AT`), with or without an `export`
+prefix, and leaves comments, blank lines and other variables (including
+configuration such as `KEYLEASE_NETWORK`) untouched. A missing file is not an
+error and is not created.
+
 #### Session store format
 
 The `.keylease/sessions.json` file stores acquired leases keyed by service id.
@@ -712,15 +766,16 @@ without ever printing the seed. Stored sessions are listed with their expiry.
 ## Contract reference
 
 `contracts/keylease-core` is a Soroban contract (`soroban-sdk` 29, built for
-`wasm32v1-none`, ~15.9 KB wasm, enforced against a 20 KB CI budget).
+`wasm32v1-none`, 24,107-byte optimized wasm, enforced against a 25 KiB CI
+budget).
 
 ### Wasm Size Budget
 
 To keep deployment fees low and ensure execution fits safely within Soroban resource limits, CI enforces a hard budget on the compiled contract artifact (`target/wasm32v1-none/release/keylease_core.wasm`):
 
-- **Maximum Allowed Size**: 20 KB (20,480 bytes)
-- **Current Size**: ~15.9 KB (15,912 bytes)
-- **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 20 KB.
+- **Maximum Allowed Size**: 25 KiB (25,600 bytes)
+- **Current Size**: 24,107 bytes with Stellar CLI 28.1.0 and the Soroban SDK 29.0.1.
+- **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 25 KiB. The budget was raised to accommodate the provider service index and keep a small margin for build variation.
 - **Explicit Override**: For exceptional additions that justify exceeding the budget, applying the `wasm-size-override` label to the pull request with a documented explanation bypasses the size check.
 
 | Entry point | Auth | Description |
@@ -730,18 +785,20 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `set_paused(paused)` | admin | Emergency pause: while `true`, `create_lease` fails with `Paused` before any escrow moves; existing leases keep being served, revoked and settled |
 | `propose_admin(new_admin)` | admin | Nominate the next admin; nothing changes until the nominee accepts |
 | `accept_admin()` | pending admin | Complete a handover (the nominee must authorise) and clear the pending slot |
-| `register_service(provider, service, price_per_call)` | provider | Register a new service, or re-price one you own (`price_per_call > 0`). Another provider's id → `Unauthorized` |
+| `register_service(provider, service, price_per_call)` | provider | Register a new service, or re-price one you own (`price_per_call` from 1 to `MAX_PRICE_PER_CALL` = 10^12 token units, 100,000 XLM per call on the native SAC). Another provider's id → `Unauthorized` |
 | `set_service_active(provider, service, active)` | provider | Pause / resume a service |
 | `quote(service, calls)` | – | Price of a batch in token smallest units |
-| `create_lease(consumer, service, calls, duration)` | consumer | Pulls `calls × price_per_call` into escrow, returns `u64` lease id. `consumer` must not be the contract itself; `duration` must be 1 to 31,536,000 seconds (1 year) |
+| `create_lease(consumer, service, calls, duration)` | consumer | Pulls `calls × price_per_call` into escrow, returns `u64` lease id. `consumer` must not be the contract itself; `duration` must be 60 (`MIN_LEASE_DURATION`) to 31,536,000 seconds (1 year) |
 | `extend_lease(lease_id, extra_calls, extra_duration)` | consumer | Extends an active, unexpired, unsettled lease. At least one argument must be nonzero; a zero value leaves that dimension unchanged. Pulls `extra_calls × price_per_call` into the same escrow, grows `calls_limit`, `expires_at` and `price_paid`, and emits `lease_extended`. No CLI command is wired up yet |
 | `use_call(lease_id, count)` | gateway | Commits served calls (clamped at `calls_limit`); emits `calls_committed` with `(calls_used, remaining)` |
 | `revoke(lease_id)` | consumer | Refunds unused calls immediately |
 | `revoke_expired_lease(lease_id)` | consumer | Refunds unused calls on expired leases |
 | `settle(lease_id)` | – (permissionless) | After expiry/exhaustion: pays provider, refunds consumer |
 | `upgrade(new_wasm_hash)` | admin | Replace the contract wasm in place (same address, same storage); emits `contract_updated`. See [Upgrades](#upgrades) |
-| `get_lease(id)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy |
+| `get_lease(id)` · `get_leases(ids)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy. `get_leases` is capped at 50 IDs and preserves input order; a missing ID returns `LeaseNotFound` |
+| `service_count()` | – | Returns the number of distinct registered services, or zero before the first registration |
 | `get_consumer_leases(consumer, start, limit)` | – | One page (`Vec<u64>`) of the lease ids `consumer` created, oldest first. See [Consumer lease index](#consumer-lease-index) |
+| `list_provider_services(provider, start, limit)` | – | One page of service IDs owned by `provider`, oldest first. See [Provider service index](#provider-service-index) |
 | `version()` | – | Contract ABI version as a `String`, equal to the crate version in `Cargo.toml`; callable before `init` |
 
 `version()` follows semver on the contract ABI: **patch** for internal fixes
@@ -788,6 +845,23 @@ work and a page read touches at most 51 entries regardless of how many leases
 a consumer has. Both get the same TTL policy as leases (set on write, extended
 on read).
 
+#### Provider service index
+
+`register_service` appends a service ID to the registering provider's
+append-only index only on its first registration. Repricing an existing
+service does not create duplicates. `list_provider_services(provider, start,
+limit) -> Vec<String>` returns one page in registration order. The page size is
+clamped to `MAX_PROVIDER_SERVICES_PAGE` (**50**); a zero limit or a start at or
+beyond the end returns an empty page.
+
+The index uses one persistent `ProviderServices(Address)` count and one
+`ProviderService(Address, u32)` entry per service. A page reads at most 51
+persistent entries (the count plus 50 service positions), independent of how
+many services that provider owns. The count and entries receive the same
+month-long TTL on write and are extended on read. This bounded read cost lets
+clients enumerate a provider's services without downloading and filtering the
+global service list.
+
 #### Upgrades
 
 `upgrade(new_wasm_hash)` requires the admin's authorisation and swaps the
@@ -796,8 +870,10 @@ executable of this contract instance via the Soroban deployer
 balance, instance storage and every persistent entry are untouched. The wasm
 must already be uploaded (`stellar contract upload`), otherwise the host traps
 and nothing changes. The swap applies when the invocation succeeds, and
-`contract_updated` (topics `(contract_updated, admin)`, data `new_wasm_hash`)
-is published in the same invocation. Executable references are deliberately not
+`contract_updated` (topics `(contract_updated, admin)`, data a map
+`{ new_wasm_hash, previous_version }`, where `previous_version` is the
+`version()` of the code being replaced) is published in the same invocation.
+See the [runbook](./docs/runbook.md#6-watching-contract-upgrades). Executable references are deliberately not
 accepted. The risk model is in [SECURITY.md](./SECURITY.md#contract-upgrades).
 
 **Migration note (0.2.0 → 0.3.0).** 0.3.0 is additive: it adds the `upgrade`
@@ -818,15 +894,34 @@ upgrade:
    fields need a migration path. `upgrade` itself must stay in the new wasm, or
    the contract becomes immutable.
 3. Deploy the same wasm to testnet over a copy of real state, upgrade, and run
-   `get_config`, `get_service`, `get_lease`, `get_consumer_leases` and a full
-   `create_lease → use_call → settle` cycle against it.
+   `get_config`, `get_service`, `get_lease`, `get_consumer_leases`,
+   `list_provider_services` and a full `create_lease → use_call → settle`
+   cycle against it.
 4. Upload the wasm, call `upgrade`, then confirm `version()` and the
    `contract_updated` event show what you expect.
 
+**Migration note (0.3.0 → 0.4.0).** 0.4.0 adds the
+`list_provider_services` view and its provider count/position keys; it does not
+change the layout of `Config`, `Service`, or `Lease`, or reorder existing
+`DataKey` variants. Only services first registered after upgrade are indexed;
+existing service records are not backfilled and repricing them does not add
+them to the index. Operators should plan a fresh deploy if complete historical
+provider indexes are required.
+
+`get_config()` returns the complete `Config`, so Soroban must decode that
+record for the view. Entry points that only need to reject calls before
+initialization (`register_service` and `set_service_active`) now check whether
+the config key exists rather than decoding the whole record; they still extend
+the instance TTL. On the Soroban SDK 29 native test harness, the CPU-budget
+regression measured 43,749 instructions for the presence check versus 44,911
+for loading the full config (about 2.6% fewer). Exact instruction counts can
+vary with SDK/host versions.
+
 Storage: `Config` and the pending admin (`PendingAdmin`, set by
 `propose_admin`) in instance storage; `Service(String)`, `Lease(u64)`,
-`ConsumerLeases(Address)` and `ConsumerLease(Address, u32)` as
-persistent entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
+`ConsumerLeases(Address)`, `ConsumerLease(Address, u32)`,
+`ProviderServices(Address)`, and `ProviderService(Address, u32)` as persistent
+entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
 The bump happens on writes (`register_service`, `create_lease`, `use_call`, …)
 and on reads: `load_config`, `load_service` and `load_lease` extend the entry
 when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
@@ -879,7 +974,10 @@ it as an incident-response action and record why it was taken (see
 
 Contract failures are typed (`Error` enum) and surface in the CLI/proxy as
 `Error(Contract, #n)`. The numeric codes are part of the ABI and are only ever
-appended, so the table below is stable across additive releases:
+appended, so the table below is stable across additive releases. The
+[contract error code reference](./docs/contract-errors.md) gives every code's
+exact name, typical cause, fix and CLI message, and which errors the CLI
+checks locally:
 
 | Code | Variant | Meaning |
 | --- | --- | --- |
@@ -902,6 +1000,15 @@ appended, so the table below is stable across additive releases:
 | 17 | `InvalidService` | Empty, invalid or overlong service id |
 | 18 | `SameAdminAndGateway` | Identical admin and gateway at init |
 | 19 | `Paused` | New leases blocked by emergency pause |
+| 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation |
+| 14 | `Unauthorized` | Caller does not own the service it tried to change (`register_service`, `set_service_active`), or no admin handover is pending |
+| 9 | `AlreadySettled` | Escrow already paid out; also rejects `extend_lease` |
+| 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation; `extend_lease` uses 10 when both extension arguments are zero or `calls_limit` would overflow, 11 when expiry would overflow and 13 when the top-up price would overflow |
+| 15 | `InvalidConsumer` | `create_lease` consumer is the contract's own address |
+| 16 | `BatchTooLarge` | `settle_many` got more than `MAX_SETTLE_BATCH` (50) ids |
+| 17 | `InvalidService` | Service id is empty, over 64 bytes or has a byte outside `[A-Za-z0-9._-]` |
+| 18 | `SameAdminAndGateway` | `init` or `set_gateway` was given the admin's address as gateway |
+| 19 | `Paused` | `create_lease` while the admin has paused new leases |
 
 The source contract is **0.4.0**. Existing codes 1–16 retain their values;
 17–19 complete variants referenced by the merged source. The existing testnet
@@ -930,6 +1037,7 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_QUOTA_FLUSH_MS` | no | `10000` | Periodic quota commit interval |
 | `KEYLEASE_CACHE_TTL_MS` | no | `30000` | Lease-state cache TTL |
 | `KEYLEASE_UPSTREAM_TIMEOUT_MS` | no | `15000` | Per-request upstream timeout in milliseconds. `0` disables the timeout; expired requests map to `504 gateway_timeout` |
+| `KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS` | no | `15000` | Maximum time to wait for upstream response headers, in milliseconds. `0` disables this deadline; expired requests map to `504 gateway_timeout`. The overall upstream timeout still applies to the response body |
 | `KEYLEASE_MAX_BODY_BYTES` | no | `33554432` (32 MiB) | Maximum allowed request body size in bytes |
 | `KEYLEASE_KEEP_ALIVE_TIMEOUT_MS` | no | `72000` | Inbound socket keep-alive window in milliseconds; short windows resist slowloris-style connection holding. Accepted range: `1`–`3600000` |
 | `KEYLEASE_REQUEST_TIMEOUT_MS` | no | `300000` | Deadline for receiving an entire inbound request, in milliseconds. An expired request is answered with `408 request_timeout` JSON. Accepted range: `1`–`3600000` |
@@ -937,7 +1045,7 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_CORS_ALLOWED_HEADERS` | no | `authorization,content-type,x-request-id` | Comma-separated request header names echoed by preflight responses. Use `*` to echo the requested headers on non-credentialed requests |
 | `KEYLEASE_CORS_ALLOW_CREDENTIALS` | no | `false` | `true` to send `Access-Control-Allow-Credentials: true`; requires explicit `KEYLEASE_CORS_ALLOWED_ORIGINS` |
 | `KEYLEASE_CORS_MAX_AGE_SECONDS` | no | `600` | `Access-Control-Max-Age` for preflight responses; accepted range `0`–`86400` |
-| `KEYLEASE_TRUST_PROXY` | no | `false` | Trusted edge proxies for `x-forwarded-*`: `true`, a hop count, or a comma-separated IP/CIDR list. When off, inbound `x-forwarded-*` headers are dropped and rebuilt from the socket |
+| `KEYLEASE_TRUST_PROXY` | no | `false` | Trusted edge proxies for `x-forwarded-*`: `true`, a hop count, or a comma-separated IP/CIDR list. When off, inbound `x-forwarded-*` headers are dropped and rebuilt from the socket. Behind nginx, use nginx's address (e.g. `127.0.0.1`); see [Running behind nginx](docs/runbook.md#6-running-behind-nginx) |
 | `KEYLEASE_MAX_INFLIGHT` | no | `1024` | Maximum concurrent proxied requests. Excess requests get `503` with `Retry-After: 1` before any quota is charged; `0` disables the cap |
 | `KEYLEASE_SERVICE_ID` | no | – | Optional upstream service identifier. When set, verifies that the lease was issued for this service (mismatches get `403 lease_service_mismatch`). Omitting this variable restores permissive behavior |
 | `KEYLEASE_RATE_LIMIT_PER_MINUTE` | no | `0` | Optional per-lease token-bucket rate limit in requests per minute (`0` disables). Denied requests get `429 rate_limited` with `Retry-After` without consuming quota |
@@ -965,7 +1073,7 @@ The on-chain quota sink tracks at most 10,000 distinct leases in its pending bat
 | `503 verification_unavailable` | Soroban RPC could not be reached (fail closed) or `/readyz` has no reachable state. Includes `Retry-After`, rounded up from the configured cache TTL and capped at 30 seconds |
 | `503 upstream_unavailable` | Upstream circuit breaker is open due to consecutive failures. Fails fast with `Retry-After` without consuming lease quota |
 | `426 upgrade_required` | `Connection: upgrade` requests (e.g. WebSocket) are not supported; rejected before verification, so no call is consumed. The response carries `Upgrade: HTTP/1.1` |
-| `502 bad_gateway` / `504 gateway_timeout` | Upstream failure (only after the lease passed); `504` is produced when `KEYLEASE_UPSTREAM_TIMEOUT_MS` elapses |
+| `502 bad_gateway` / `504 gateway_timeout` | Upstream failure (only after the lease passed); `504` is produced when `KEYLEASE_UPSTREAM_TIMEOUT_MS` or `KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS` elapses |
 
 ### Body encoding
 
@@ -1051,7 +1159,10 @@ keylease-gateway/
 │   └── proxy/                         # @keylease/proxy
 │       └── src/{index,server,verifier,quota,cache}.ts
 ├── docs/
+│   ├── architecture.md                # trust boundaries, threat model, verification sequence
+│   ├── migration.md                   # migrating from static API keys to KeyLease leases
 │   ├── runbook.md                     # operator runbook: startup, 5xx, quota, rotation
+│   ├── troubleshooting.md             # CLI, contract, and proxy error reference
 │   └── mainnet-readiness.md           # mainnet gates, solvency checks, drill, sign-off
 ├── deployments.json                   # testnet contract ids + tx hashes
 ├── .github/workflows/ci.yml           # TS: lint/build/tsc/test · Rust: cargo test + wasm
@@ -1093,6 +1204,7 @@ use_call(lease_id: u64, count: u32) -> Lease
 revoke(lease_id: u64) -> Lease
 settle(lease_id: u64) -> Lease
 get_consumer_leases(consumer: Address, start: u32, limit: u32) -> Vec<u64>
+list_provider_services(provider: Address, start: u32, limit: u32) -> Vec<String>
 upgrade(new_wasm_hash: BytesN<32>)
 ```
 

@@ -5,7 +5,9 @@
 contract entrypoints with the smallest failing input below. Its macro asserts
 both the typed error and the numeric discriminant. State setup uses funded
 mock-auth consumer/provider accounts where required; host signature failures
-are tested separately with auth mocks cleared. No typed variant is intentionally
+are tested separately with auth mocks cleared. The lease-id exhaustion case
+sets boundary state directly because valid bounded prices cannot overflow a quote.
+No typed variant is intentionally
 unreachable; that decision is also recorded immediately above the Rust test.
 
 | Code | Variant | Minimal failing call or prerequisite |
@@ -22,7 +24,7 @@ unreachable; that decision is also recorded immediately above the Rust test.
 | 10 | `InvalidCalls` | quote(service, 0) |
 | 11 | `InvalidDuration` | create_lease with duration 0 |
 | 12 | `InvalidPrice` | register_service with price 0 |
-| 13 | `InvalidAmount` | quote 2 calls at i128::MAX price |
+| 13 | `InvalidAmount` | create_lease after test storage sets lease_count to u64::MAX |
 | 14 | `Unauthorized` | register an owned id with a different provider |
 | 15 | `InvalidConsumer` | create_lease with contract address as consumer |
 | 16 | `BatchTooLarge` | settle_many with 51 ids |
@@ -44,9 +46,8 @@ signatures trap in the host and need not have a typed contract code.
 
 ## Deployment compatibility
 
-Source version 0.4.0 appends 17–19 while retaining existing 1–16. Merged source
-had referenced three absent variants and missing bounds, pause/index/event
-helpers; those definitions are restored so it can compile and run its tests.
+Source version 0.4.0 appends 17–19 while retaining existing 1–16. The
+regression matrix covers every typed variant against the merged contract ABI.
 `BatchTooLarge` keeps code 16; earlier separate proposals using 16 for other
 variants must not be deployed together with conflicting discriminants.
 

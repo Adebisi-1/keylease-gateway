@@ -19,8 +19,8 @@
 //! Amounts are in the token's smallest unit (stroops for the native SAC).
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
-    ContractExecutable, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, token, Address, BytesN,
+    ContractExecutable, Env, IntoVal, Map, Symbol, Val, Vec,
 };
 
 /// Contract ABI version burned into the wasm. Taken from `Cargo.toml` at
@@ -41,18 +41,36 @@ const MIN_TTL: u32 = DAY_IN_LEDGERS * 7;
 /// Extend it to a month.
 const EXTEND_TO: u32 = DAY_IN_LEDGERS * 30;
 
+/// Maximum calls allowed per single lease.
+pub const MAX_CALLS: u32 = 1_000_000;
+/// Shortest lease, in seconds. A shorter lease could expire between
+/// `create_lease` and the first proxied request.
+pub const MIN_LEASE_DURATION: u64 = 60;
+/// Longest lease: one year in seconds.
+pub const MAX_LEASE_DURATION: u64 = 31_536_000;
+/// Service identifiers are 1 to 64 bytes of `[A-Za-z0-9._-]`.
+pub const MIN_SERVICE_LEN: u32 = 1;
+pub const MAX_SERVICE_LEN: u32 = 64;
+/// Highest `price_per_call` `register_service` accepts: 10^12 token units
+/// (100,000 XLM per call on the native SAC). A price above it is rejected
+/// with `InvalidPrice`, so a slipped extra zero fails loudly, and even
+/// `u32::MAX` calls at this price stay far inside `i128` for observers that
+/// sum lease totals.
+pub const MAX_PRICE_PER_CALL: i128 = 1_000_000_000_000;
+/// Maximum number of IDs accepted by one `settle_many` call.
+pub const MAX_SETTLE_BATCH: u32 = 50;
+/// Largest batch accepted by `get_leases`.
+/// Requests above this limit return `BatchTooLarge` instead of growing
+/// transaction read costs with the caller's input.
+pub const MAX_GET_LEASES_BATCH: u32 = 50;
+/// Largest service page returned by `list_services`.
+pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
 /// Largest page `get_consumer_leases` returns. A larger `limit` is clamped to
 /// this value, so one call reads at most this many index entries (plus the
 /// count) and stays well inside the per-transaction read budget.
 pub const MAX_CONSUMER_LEASES_PAGE: u32 = 50;
-
-/// Bounds already enforced by the public entrypoints; restored after upstream merges.
-pub const MIN_SERVICE_LEN: u32 = 1;
-pub const MAX_SERVICE_LEN: u32 = 64;
-pub const MAX_CALLS: u32 = 1_000_000;
-pub const MAX_LEASE_DURATION: u64 = 365 * 24 * 3600;
-pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
-pub const MAX_SETTLE_BATCH: u32 = 50;
+/// Largest page `list_provider_services` returns.
+pub const MAX_PROVIDER_SERVICES_PAGE: u32 = 50;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -76,11 +94,12 @@ pub enum Error {
     InvalidConsumer = 15,
     /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
     BatchTooLarge = 16,
-    /// Invalid service identifier; existing numeric codes 1–16 are preserved.
+    /// Service id is empty, longer than `MAX_SERVICE_LEN` or has a byte
+    /// outside `[A-Za-z0-9._-]`.
     InvalidService = 17,
-    /// Initialization requires separate admin and gateway roles.
+    /// `init` or `set_gateway` was given the admin's address as gateway.
     SameAdminAndGateway = 18,
-    /// New leases are disabled by the existing emergency pause.
+    /// `create_lease` while the admin has paused new leases.
     Paused = 19,
 }
 
@@ -91,6 +110,10 @@ pub struct Config {
     /// SEP-41 token used for escrow (the native SAC on most deployments).
     pub token: Address,
     /// Account allowed to commit served calls (`use_call`).
+    ///
+    /// Invariant: never equal to `admin`. `init` and `set_gateway` both reject
+    /// it with [`Error::SameAdminAndGateway`], so the key that commits quota
+    /// cannot also rotate roles, pause or upgrade the contract.
     pub gateway: Address,
     pub lease_count: u64,
     /// Emergency switch for new leases. While `true`, `create_lease` fails
@@ -135,6 +158,12 @@ pub enum DataKey {
     /// Admin nominated by the current admin, awaiting `accept_admin`.
     PendingAdmin,
     Service(soroban_sdk::String),
+    /// List of registered service IDs in insertion order (append-only).
+    ServiceList,
+    /// Number of services registered by a provider (`u32`).
+    ProviderServices(Address),
+    /// Service id at zero-based `position` in a provider's index.
+    ProviderService(Address, u32),
     Lease(u64),
     /// Number of leases ever created by a consumer (`u32`). Together with
     /// `ConsumerLease` this forms the consumer's append-only lease index.
@@ -143,34 +172,6 @@ pub enum DataKey {
     /// One entry per lease keeps `create_lease` O(1) and page reads
     /// O(limit) no matter how many leases a consumer accumulates.
     ConsumerLease(Address, u32),
-    /// Append-only service registry used by list_services.
-    ServiceList,
-}
-
-/// Published by `upgrade`: topics `(contract_updated, admin)`, data
-/// `new_wasm_hash`. Same wire shape as the other events in this contract.
-#[contractevent(topics = ["contract_updated"], data_format = "single-value")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContractUpdated {
-    #[topic]
-    pub admin: Address,
-    pub new_wasm_hash: BytesN<32>,
-}
-
-fn load_service_list(env: &Env) -> soroban_sdk::Vec<soroban_sdk::String> {
-    let key = DataKey::ServiceList;
-    if let Some(list) = env.storage().persistent().get(&key) {
-        bump_persistent_ttl(env, &key);
-        list
-    } else {
-        soroban_sdk::Vec::new(env)
-    }
-}
-
-fn store_service_list(env: &Env, list: &soroban_sdk::Vec<soroban_sdk::String>) {
-    let key = DataKey::ServiceList;
-    env.storage().persistent().set(&key, list);
-    bump_persistent_ttl(env, &key);
 }
 
 /// Split escrow between consumed and unused calls.
@@ -231,13 +232,27 @@ fn load_config(env: &Env) -> Result<Config, Error> {
     Ok(config)
 }
 
+/// Check initialization without deserializing `Config` when its fields are
+/// not needed, while retaining the instance TTL bump performed by `load_config`.
+fn ensure_initialized(env: &Env) -> Result<(), Error> {
+    if !env.storage().instance().has(&config_key()) {
+        return Err(Error::NotInitialized);
+    }
+    bump_instance_ttl(env);
+    Ok(())
+}
+
 fn store_config(env: &Env, config: &Config) {
     env.storage().instance().set(&config_key(), config);
     bump_instance_ttl(env);
 }
 
 /// Validates that a service identifier is non-empty, at most `MAX_SERVICE_LEN` bytes,
-/// and contains only ASCII alphanumeric characters, hyphens, underscores, or dots.
+/// contains only ASCII alphanumeric characters, hyphens, underscores, or dots,
+/// and has no whitespace (including no leading or trailing whitespace).
+///
+/// Identifiers are never trimmed or normalised on chain: a rejected id is
+/// never stored, and an accepted id is stored exactly as given.
 pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let len = service.len();
     if !(MIN_SERVICE_LEN..=MAX_SERVICE_LEN).contains(&len) {
@@ -247,8 +262,7 @@ pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let slice = &mut buf[..len as usize];
     service.copy_into_slice(slice);
     for &b in slice.iter() {
-        let is_allowed = matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.');
-        if !is_allowed {
+        if !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.') {
             return Err(Error::InvalidService);
         }
     }
@@ -283,6 +297,23 @@ fn store_lease(env: &Env, lease: &Lease) {
     bump_persistent_ttl(env, &key);
 }
 
+fn load_service_list(env: &Env) -> Vec<soroban_sdk::String> {
+    let key = DataKey::ServiceList;
+    match env.storage().persistent().get(&key) {
+        Some(list) => {
+            bump_persistent_ttl(env, &key);
+            list
+        }
+        None => Vec::new(env),
+    }
+}
+
+fn store_service_list(env: &Env, list: &Vec<soroban_sdk::String>) {
+    let key = DataKey::ServiceList;
+    env.storage().persistent().set(&key, list);
+    bump_persistent_ttl(env, &key);
+}
+
 /// Number of entries in `consumer`'s lease index (`0` if they never leased).
 fn consumer_lease_count(env: &Env, consumer: &Address) -> u32 {
     let key = DataKey::ConsumerLeases(consumer.clone());
@@ -307,6 +338,35 @@ fn append_consumer_lease(env: &Env, consumer: &Address, lease_id: u64) -> Result
     bump_persistent_ttl(env, &entry);
 
     let count = DataKey::ConsumerLeases(consumer.clone());
+    env.storage().persistent().set(&count, &next);
+    bump_persistent_ttl(env, &count);
+    Ok(())
+}
+
+fn provider_service_count(env: &Env, provider: &Address) -> u32 {
+    let key = DataKey::ProviderServices(provider.clone());
+    match env.storage().persistent().get::<_, u32>(&key) {
+        Some(count) => {
+            bump_persistent_ttl(env, &key);
+            count
+        }
+        None => 0,
+    }
+}
+
+fn append_provider_service(
+    env: &Env,
+    provider: &Address,
+    service: &soroban_sdk::String,
+) -> Result<(), Error> {
+    let position = provider_service_count(env, provider);
+    let next = position.checked_add(1).ok_or(Error::InvalidAmount)?;
+
+    let entry = DataKey::ProviderService(provider.clone(), position);
+    env.storage().persistent().set(&entry, service);
+    bump_persistent_ttl(env, &entry);
+
+    let count = DataKey::ProviderServices(provider.clone());
     env.storage().persistent().set(&count, &next);
     bump_persistent_ttl(env, &count);
     Ok(())
@@ -340,11 +400,16 @@ impl KeyleaseCore {
         Ok(())
     }
 
-    /// Admin-only: replace the gateway authorized to commit calls.
-    // Admin-only: rotate the account that commits on-chain quota.
+    /// Admin-only: rotate the account that commits on-chain quota.
+    ///
+    /// The new gateway may not be the admin (`SameAdminAndGateway`), the same
+    /// separation of roles `init` enforces.
     pub fn set_gateway(env: Env, gateway: Address) -> Result<(), Error> {
         let mut config = load_config(&env)?;
         config.admin.require_auth();
+        if gateway == config.admin {
+            return Err(Error::SameAdminAndGateway);
+        }
         config.gateway = gateway.clone();
         store_config(&env, &config);
         env.events().publish(
@@ -386,11 +451,7 @@ impl KeyleaseCore {
             .set(&DataKey::PendingAdmin, &new_admin);
         bump_instance_ttl(&env);
         env.events().publish(
-            (
-                Symbol::new(&env, "admin_proposed"),
-                config.admin.clone(),
-                new_admin.clone(),
-            ),
+            (Symbol::new(&env, "admin_proposed"), config.admin, new_admin),
             (1u32, env.ledger().timestamp()),
         );
         Ok(())
@@ -412,72 +473,78 @@ impl KeyleaseCore {
         env.storage().instance().remove(&DataKey::PendingAdmin);
         store_config(&env, &config);
         env.events().publish(
-            (Symbol::new(&env, "admin_changed"), pending.clone()),
+            (Symbol::new(&env, "admin_changed"), pending),
             (1u32, env.ledger().timestamp()),
         );
         Ok(())
     }
 
-    /// Admin-only: upgrade to uploaded WASM while retaining contract storage.
-    // Admin-only: replace this contract's wasm with `new_wasm_hash`.
-    //
-    // The contract address, its instance storage (config, pending admin) and
-    // every persistent entry (services, leases, consumer lease indexes, and
-    // the escrowed token balance) stay where they are: only the executable
-    // changes. The new wasm must already be uploaded to the ledger, otherwise
-    // the host traps and nothing changes. The swap takes effect once this
-    // invocation completes successfully, so the `contract_updated` event
-    // (`(contract_updated, admin)` topics, `new_wasm_hash` data) is only ever
-    // observed for an upgrade that actually happened.
-    //
-    // Only a plain wasm hash is accepted: executable references are not, so
-    // an upgrade can never hand control of the code to another account.
+    /// Admin-only: replace this contract's wasm with `new_wasm_hash`.
+    ///
+    /// The contract address, its instance storage (config, pending admin) and
+    /// every persistent entry (services, leases, consumer lease indexes, and
+    /// the escrowed token balance) stay where they are: only the executable
+    /// changes. The new wasm must already be uploaded to the ledger, otherwise
+    /// the host traps and nothing changes. The swap takes effect once this
+    /// invocation completes successfully, so the `contract_updated` event
+    /// (`(contract_updated, admin)` topics, `{ new_wasm_hash,
+    /// previous_version }` data) is only ever observed for an upgrade that
+    /// actually happened.
+    ///
+    /// Only a plain wasm hash is accepted: executable references are not, so
+    /// an upgrade can never hand control of the code to another account.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
         let config = load_config(&env)?;
         config.admin.require_auth();
         env.deployer()
             .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
-        ContractUpdated {
-            admin: config.admin,
-            new_wasm_hash,
-        }
-        .publish(&env);
+        let mut data: Map<Symbol, Val> = Map::new(&env);
+        data.set(
+            Symbol::new(&env, "new_wasm_hash"),
+            new_wasm_hash.into_val(&env),
+        );
+        data.set(
+            Symbol::new(&env, "previous_version"),
+            soroban_sdk::String::from_str(&env, CONTRACT_VERSION).into_val(&env),
+        );
+        env.events()
+            .publish((Symbol::new(&env, "contract_updated"), config.admin), data);
         Ok(())
     }
 
-    /// Register or update a service with provider authorization and a positive price.
-    // Provider-only: register a new priced service or re-price your own.
-    //
-    // A service id belongs to the provider that first registered it. Calling
-    // this for an id registered by a *different* provider fails with
-    // `Unauthorized` and leaves the stored service untouched, so nobody can
-    // take over another provider's name, price or future lease payouts. The
-    // owner may call it again to update the price (which also marks the
-    // service active, as before). Existing leases are never touched: each one
-    // snapshots its provider and escrowed price at creation.
+    /// Provider-only: register a new priced service or re-price your own.
+    ///
+    /// `price_per_call` must be 1 to `MAX_PRICE_PER_CALL`; anything else
+    /// fails with `InvalidPrice`.
+    ///
+    /// A service id belongs to the provider that first registered it. Calling
+    /// this for an id registered by a *different* provider fails with
+    /// `Unauthorized` and leaves the stored service untouched, so nobody can
+    /// take over another provider's name, price or future lease payouts. The
+    /// owner may call it again to update the price (which also marks the
+    /// service active, as before). Existing leases are never touched: each one
+    /// snapshots its provider and escrowed price at creation.
     pub fn register_service(
         env: Env,
         provider: Address,
         service: soroban_sdk::String,
         price_per_call: i128,
     ) -> Result<Service, Error> {
-        load_config(&env)?;
+        ensure_initialized(&env)?;
         provider.require_auth();
         validate_service_id(&service)?;
-        if price_per_call <= 0 {
+        if price_per_call <= 0 || price_per_call > MAX_PRICE_PER_CALL {
             return Err(Error::InvalidPrice);
         }
         let key = DataKey::Service(service.clone());
         let existing = env.storage().persistent().get::<_, Service>(&key);
-        let is_new = existing.is_none();
-        let lease_count = if let Some(existing) = existing {
+        if let Some(existing) = &existing {
             if existing.provider != provider {
                 return Err(Error::Unauthorized);
             }
-            existing.lease_count
-        } else {
-            0
-        };
+        }
+        let is_new = existing.is_none();
+        let lease_count = existing.map_or(0, |s| s.lease_count);
         let stored = Service {
             provider: provider.clone(),
             service: service.clone(),
@@ -489,9 +556,10 @@ impl KeyleaseCore {
         bump_persistent_ttl(&env, &key);
 
         if is_new {
-            let mut list = load_service_list(&env);
-            list.push_back(service.clone());
-            store_service_list(&env, &list);
+            let mut services = load_service_list(&env);
+            services.push_back(service.clone());
+            store_service_list(&env, &services);
+            append_provider_service(&env, &provider, &service)?;
         }
 
         env.events().publish(
@@ -533,7 +601,7 @@ impl KeyleaseCore {
         service: soroban_sdk::String,
         active: bool,
     ) -> Result<Service, Error> {
-        load_config(&env)?;
+        ensure_initialized(&env)?;
         provider.require_auth();
         let mut stored = load_service(&env, &service)?;
         if stored.provider != provider {
@@ -560,15 +628,16 @@ impl KeyleaseCore {
             .ok_or(Error::InvalidAmount)
     }
 
-    /// Consumer-authenticated: prepay a bounded lease into token escrow.
-    // Prepays a lease: transfers `calls * price_per_call` from `consumer`
-    // into escrow and returns the new lease id.
-    //
-    // The consumer may not be this contract: escrow would move from the
-    // contract to itself and the refund could never reach a real account
-    // (`InvalidConsumer`). The admin and gateway are deliberately allowed —
-    // they are ordinary accounts that can receive refunds, and an operator
-    // leasing their own service for smoke tests is a legitimate use.
+    /// Prepays a lease: transfers `calls * price_per_call` from `consumer`
+    /// into escrow and returns the new lease id. `duration` is in seconds,
+    /// from `MIN_LEASE_DURATION` (60) to `MAX_LEASE_DURATION` (one year);
+    /// anything else fails with `InvalidDuration` before tokens move.
+    ///
+    /// The consumer may not be this contract: escrow would move from the
+    /// contract to itself and the refund could never reach a real account
+    /// (`InvalidConsumer`). The admin and gateway are deliberately allowed —
+    /// they are ordinary accounts that can receive refunds, and an operator
+    /// leasing their own service for smoke tests is a legitimate use.
     pub fn create_lease(
         env: Env,
         consumer: Address,
@@ -583,7 +652,7 @@ impl KeyleaseCore {
         if calls == 0 || calls > MAX_CALLS {
             return Err(Error::InvalidCalls);
         }
-        if duration == 0 || duration > MAX_LEASE_DURATION {
+        if !(MIN_LEASE_DURATION..=MAX_LEASE_DURATION).contains(&duration) {
             return Err(Error::InvalidDuration);
         }
         let expires_at = env
@@ -613,7 +682,10 @@ impl KeyleaseCore {
         let contract_address = env.current_contract_address();
         token::Client::new(&env, &config.token).transfer(&consumer, &contract_address, &amount);
 
-        let id = config.lease_count + 1;
+        let id = config
+            .lease_count
+            .checked_add(1)
+            .ok_or(Error::InvalidAmount)?;
         config.lease_count = id;
         store_config(&env, &config);
 
@@ -678,8 +750,7 @@ impl KeyleaseCore {
         Ok(lease)
     }
 
-    /// Stored consumer only: end a lease and pay consumed calls/refund the remainder.
-    // Consumer-only: end a lease early and refund the unused calls.
+    /// Consumer-only: end a lease early, pay for used calls, and refund the rest.
     pub fn revoke(env: Env, lease_id: u64) -> Result<Lease, Error> {
         let mut lease = load_lease(&env, lease_id)?;
         lease.consumer.require_auth();
@@ -689,22 +760,14 @@ impl KeyleaseCore {
         let config = load_config(&env)?;
         let (payable, refund) =
             calculate_payout(lease.price_paid, lease.calls_used, lease.calls_limit)?;
+        let token_client = token::Client::new(&env, &config.token);
+        let contract_address = env.current_contract_address();
 
         if payable > 0 {
-            let contract_address = env.current_contract_address();
-            token::Client::new(&env, &config.token).transfer(
-                &contract_address,
-                &lease.provider,
-                &payable,
-            );
+            token_client.transfer(&contract_address, &lease.provider, &payable);
         }
         if refund > 0 {
-            let contract_address = env.current_contract_address();
-            token::Client::new(&env, &config.token).transfer(
-                &contract_address,
-                &lease.consumer,
-                &refund,
-            );
+            token_client.transfer(&contract_address, &lease.consumer, &refund);
         }
 
         lease.active = false;
@@ -801,23 +864,43 @@ impl KeyleaseCore {
         load_lease(&env, lease_id)
     }
 
-    /// Read one registered service, extending its storage TTL.
-    // Registered service, including its price per call.
+    /// Loads several leases in request order.
+    ///
+    /// An input may contain at most `MAX_GET_LEASES_BATCH = 50` IDs. Empty
+    /// input returns an empty vector. Each successful read bumps the lease
+    /// TTL just like `get_lease`. If any ID is missing, `LeaseNotFound` is
+    /// returned and no partial result is returned.
+    pub fn get_leases(env: Env, ids: Vec<u64>) -> Result<Vec<Lease>, Error> {
+        if ids.len() > MAX_GET_LEASES_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        let mut leases = Vec::new(&env);
+        for id in ids.iter() {
+            leases.push_back(load_lease(&env, id)?);
+        }
+        Ok(leases)
+    }
+
+    /// Registered service, including its price per call.
     pub fn get_service(env: Env, service: soroban_sdk::String) -> Result<Service, Error> {
         load_service(&env, &service)
     }
 
-    /// Read a bounded page of consumer lease ids in creation order, including settled ids.
-    // One page of the lease ids `consumer` created, oldest first.
-    //
-    // * Ordering: ascending creation order, which is also ascending lease id.
-    //   The index is append-only, so a page never shifts once written.
-    // * `start` is a zero-based offset into that list; `limit` is the page
-    //   size. A `limit` above `MAX_CONSUMER_LEASES_PAGE` is clamped to it, and
-    //   `limit == 0` or a `start` at or past the end returns an empty page.
-    //   To walk everything, keep calling with `start += page.len()` until a
-    //   page comes back shorter than the requested (clamped) limit.
-    // * Settled and revoked leases stay listed; read `get_lease` for status.
+    /// Number of services registered across all providers.
+    pub fn service_count(env: Env) -> u32 {
+        load_service_list(&env).len()
+    }
+
+    /// One page of the lease ids `consumer` created, oldest first.
+    ///
+    /// * Ordering: ascending creation order, which is also ascending lease id.
+    ///   The index is append-only, so a page never shifts once written.
+    /// * `start` is a zero-based offset into that list; `limit` is the page
+    ///   size. A `limit` above `MAX_CONSUMER_LEASES_PAGE` is clamped to it, and
+    ///   `limit == 0` or a `start` at or past the end returns an empty page.
+    ///   To walk everything, keep calling with `start += page.len()` until a
+    ///   page comes back shorter than the requested (clamped) limit.
+    /// * Settled and revoked leases stay listed; read `get_lease` for status.
     pub fn get_consumer_leases(env: Env, consumer: Address, start: u32, limit: u32) -> Vec<u64> {
         let mut page = Vec::new(&env);
         let total = consumer_lease_count(&env, &consumer);
@@ -837,8 +920,42 @@ impl KeyleaseCore {
         page
     }
 
-    /// Read contract configuration and the number of leases created.
-    // Contract configuration plus the number of leases ever created.
+    /// Permissionless view of one page of service IDs registered by `provider`,
+    /// oldest first.
+    ///
+    /// `start` is a zero-based offset. `limit` is clamped to
+    /// `MAX_PROVIDER_SERVICES_PAGE`; zero limits and out-of-range starts return
+    /// an empty page. Reads touch at most one count entry and 50 position
+    /// entries, independent of the provider's total number of services.
+    pub fn list_provider_services(
+        env: Env,
+        provider: Address,
+        start: u32,
+        limit: u32,
+    ) -> Vec<soroban_sdk::String> {
+        let mut page = Vec::new(&env);
+        let total = provider_service_count(&env, &provider);
+        let limit = limit.min(MAX_PROVIDER_SERVICES_PAGE);
+        if start >= total || limit == 0 {
+            return page;
+        }
+
+        let end = start.saturating_add(limit).min(total);
+        for position in start..end {
+            let key = DataKey::ProviderService(provider.clone(), position);
+            if let Some(service) = env
+                .storage()
+                .persistent()
+                .get::<_, soroban_sdk::String>(&key)
+            {
+                bump_persistent_ttl(&env, &key);
+                page.push_back(service);
+            }
+        }
+        page
+    }
+
+    /// Contract configuration plus the number of leases ever created.
     pub fn get_config(env: Env) -> Result<Config, Error> {
         load_config(&env)
     }

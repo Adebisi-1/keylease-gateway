@@ -3,11 +3,11 @@
  * token (signature + cached on-chain state + local quota), then forwards
  * allowed requests to the protected upstream API.
  */
-import type { Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
+import type { Socket } from 'node:net';
 import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
-import Fastify, { type ConnectionError, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import type { LeaseVerifier } from './verifier.js';
 
 /** Headers defined by RFC 9110 that must never be forwarded verbatim. */
@@ -24,24 +24,15 @@ export const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
   'content-length',
 ]);
 
+/** Response headers that are dropped instead of copied verbatim. */
+export const DROPPED_RESPONSE_HEADERS: ReadonlySet<string> = new Set(['content-encoding']);
+
 /** Browser CORS policy applied to preflight and forwarded responses. */
 export interface CorsOptions {
-  /**
-   * Origins allowed to read responses. `*` allows any origin, but cannot be
-   * combined with `allowCredentials`. Defaults to `["*"]`.
-   */
   allowedOrigins?: string[];
-  /**
-   * Request header names echoed by preflight responses. Lowercase tokens, or
-   * `*` to echo whatever the browser asked for (non-credentialed requests
-   * only). Defaults to Authorization, Content-Type and X-Request-Id.
-   */
   allowedHeaders?: string[];
-  /** Methods advertised by preflight responses. Defaults to the routed methods. */
   allowedMethods?: string[];
-  /** Send `Access-Control-Allow-Credentials: true`. Requires explicit origins. */
   allowCredentials?: boolean;
-  /** `Access-Control-Max-Age` in seconds. Defaults to 600. */
   maxAgeSeconds?: number;
 }
 
@@ -68,15 +59,11 @@ export const DEFAULT_CORS_ALLOWED_METHODS: readonly string[] = [
   'OPTIONS',
 ];
 export const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
-
-/** Custom headers the browser is allowed to read from proxy responses. */
 export const CORS_EXPOSED_HEADERS: readonly string[] = [
   'x-request-id',
   'x-keylease-lease-id',
   'x-keylease-calls-remaining',
 ];
-
-export const DROPPED_RESPONSE_HEADERS: ReadonlySet<string> = new Set(['content-encoding']);
 
 export type CircuitState = 'closed' | 'open' | 'half-open';
 
@@ -175,6 +162,8 @@ export interface ProxyOptions {
   fetchImpl?: typeof fetch;
   /** Optional allowlist of headers to forward upstream. */
   allowedHeaders?: ReadonlySet<string> | string[];
+  /** Browser cross-origin response policy. */
+  cors?: CorsOptions;
   /** Fastify logger toggle. Defaults to `false`. */
   logger?: boolean;
   /** Forward the caller's lease token upstream. Defaults to `false`. */
@@ -183,8 +172,19 @@ export interface ProxyOptions {
   forwardHeaders?: Iterable<string> | undefined;
   /** Per-request upstream timeout in milliseconds. Defaults to 15s; 0 disables it. */
   requestTimeoutMs?: number;
+  /** Fastify keep-alive timeout in milliseconds. */
+  keepAliveTimeoutMs?: number;
+  /** Fastify inbound request timeout in milliseconds. */
+  incomingRequestTimeoutMs?: number;
+  /** Deadline for upstream response headers in milliseconds. Defaults to 15s; 0 disables it. */
+  responseHeaderTimeoutMs?: number;
   /** Expose Prometheus metrics on /metrics. Defaults to `false`. */
   metricsEnabled?: boolean;
+  /**
+   * Service id label for metrics. When omitted, verifier.serviceId or "default"
+   * is used. Cardinality is fixed to this single configured value.
+   */
+  metricsServiceId?: string;
   /** Maximum request body size in bytes. Defaults to 32 MiB. */
   maxBodyBytes?: number;
   /**
@@ -207,28 +207,70 @@ export interface ProxyOptions {
   circuitBreaker?: CircuitBreaker;
   /** Injected clock for testing. */
   clock?: () => number;
-
   /**
-   * Idle keep-alive window for inbound sockets in milliseconds. Passed to
-   * Fastify's `keepAliveTimeout`. When omitted, Fastify's default applies.
+   * When `true`, validate and forward W3C `traceparent` / `tracestate` headers
+   * from the client, or generate a fresh traceparent when the client sent none.
+   * Defaults to `false`.
    */
-  keepAliveTimeoutMs?: number;
+  forwardTraceHeaders?: boolean;
   /**
-   * Deadline for receiving an entire inbound request, in milliseconds. Passed
-   * to Fastify's `requestTimeout`; an expired request gets a `408` with a JSON
-   * `request_timeout` body. When omitted, Fastify/Node's default applies.
+   * Optional quota sink. When provided and `metricsEnabled` is true, flush
+   * counters and pending-call gauges are rendered in /metrics.
    */
-  incomingRequestTimeoutMs?: number;
-  /** CORS policy for browser clients. */
-  cors?: CorsOptions;
+  quotaSink?: { stats(): { flushSuccesses: number; flushFailures: number; pendingCalls: number; pendingLeases: number } } | undefined;
 }
 
 export const DEFAULT_MAX_IN_FLIGHT = 1024;
 /** Default per-request upstream timeout; `0` disables it. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+/** Default deadline for receiving upstream response headers. */
+export const DEFAULT_RESPONSE_HEADER_TIMEOUT_MS = 15_000;
 
 const REQUEST_ID_HEADER = 'x-request-id';
-const VALID_REQUEST_ID = /^[A-Za-z0-9._:~+=/-]{1,128}$/;
+const VALID_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Applies `Cache-Control: no-store` to a denial or error reply so that shared
+ * caches (CDNs, reverse proxies) never replay a per-token denial.  Only set
+ * when no `Cache-Control` header has been placed already (upstream responses
+ * arrive through `copyResponseHeaders` which must not be overridden).
+ */
+export function applyNoCacheToErrorReply(reply: FastifyReply): FastifyReply {
+  if (!reply.hasHeader('cache-control')) {
+    reply.header('cache-control', 'no-store');
+  }
+  return reply;
+}
+
+/**
+ * W3C traceparent format: version-traceid-parentid-flags
+ * https://www.w3.org/TR/trace-context/#traceparent-header-field-values
+ */
+const TRACEPARENT_RE =
+  /^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i;
+
+/**
+ * Returns `traceparent` unchanged if it matches the W3C format, otherwise
+ * `undefined`.  An all-zero trace-id is invalid per the spec.
+ */
+export function validateTraceparent(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const lower = value.toLowerCase();
+  if (!TRACEPARENT_RE.test(lower)) return undefined;
+  // All-zero trace-id is explicitly invalid (§3.2.2.3)
+  if (lower.slice(3, 35) === '0'.repeat(32)) return undefined;
+  return lower;
+}
+
+/**
+ * Generates a fresh W3C traceparent with a random 128-bit trace-id,
+ * a zero parent-id and flags=01 (sampled).
+ * A single UUID supplies the 32 hex-char trace-id (128 bits, dashes stripped).
+ */
+export function generateTraceparent(): string {
+  const traceId = randomUUID().replace(/-/g, '');
+  return `00-${traceId}-0000000000000000-01`;
+}
 
 /** Returns the inbound request id when it is safe to reuse, otherwise a fresh one. */
 export function resolveRequestId(incoming: string | string[] | undefined): string {
@@ -237,6 +279,11 @@ export function resolveRequestId(incoming: string | string[] | undefined): strin
 }
 
 export const METRICS_LATENCY_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
+
+/** Escape a Prometheus label value per the text exposition format. */
+export function escapePrometheusLabelValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+}
 
 export interface ForwardedRequestInit {
   method: string;
@@ -288,14 +335,18 @@ export function isAllowedForwardHeader(
 export function buildUpstreamHeaders(
   headers: Record<string, string | string[] | undefined>,
   options: {
+    allowedHeaders?: ReadonlySet<string> | string[];
     forwardAuthorization?: boolean;
     forwardHeaders?: Iterable<string> | undefined;
-    allowedHeaders?: ReadonlySet<string> | string[];
   } = {},
 ): Record<string, string> {
   const extraHeaders = options.forwardHeaders
     ? new Set(Array.from(options.forwardHeaders, (h) => h.toLowerCase().trim()).filter(Boolean))
     : undefined;
+  const configuredHeaders = new Set([
+    ...(extraHeaders ?? []),
+    ...(options.allowedHeaders ?? []),
+  ].map((header) => header.toLowerCase()));
   const out: Record<string, string> = {};
   const allowlist = options.allowedHeaders
     ? new Set(Array.from(options.allowedHeaders).map((h) => h.toLowerCase()))
@@ -307,13 +358,17 @@ export function buildUpstreamHeaders(
     if (lower.startsWith('x-keylease-')) continue;
     // Forwarding metadata is rebuilt by the proxy from trusted values only.
     if (lower.startsWith('x-forwarded-')) continue;
+    if (allowlist !== undefined && !allowlist.has(lower)) continue;
     if (lower === 'authorization') {
       if (options.forwardAuthorization === true) {
         out[lower] = Array.isArray(value) ? value.join(', ') : value;
       }
       continue;
     }
-    if (allowlist === undefined ? isAllowedForwardHeader(lower, extraHeaders) : allowlist.has(lower) || extraHeaders?.has(lower)) {
+    if (
+      isAllowedForwardHeader(lower, configuredHeaders) &&
+      (allowlist === undefined || allowlist.has(lower))
+    ) {
       out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
     }
   }
@@ -342,12 +397,12 @@ function allowsBody(method: string): boolean {
  *
  * `content-encoding` is dropped because the body handed to Fastify has already
  * been decoded by `fetch` (see {@link DROPPED_RESPONSE_HEADERS}); `content-length`
- * is dropped with the hop-by-hop set and regenerated by Fastify for the actual
- * payload, including the empty bodies of HEAD, 204 and 304 responses.
+ * is dropped with the hop-by-hop set because the response body is streamed and
+ * its decoded length is not known when headers are copied.
  */
 export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void {
-  const accumulated = new Map<string, string[]>();
   const setCookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+  const accumulated = new Map<string, string[]>();
   for (const [key, value] of headers) {
     const lower = key.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
@@ -373,7 +428,7 @@ export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void
 export function isCorsPreflight(
   request: Pick<FastifyRequest, 'method' | 'headers'>,
 ): boolean {
-  if (request.method !== 'OPTIONS' || typeof request.headers.origin !== 'string' || request.headers.origin.trim() === '') return false;
+  if (request.method !== 'OPTIONS' || !request.headers.origin?.trim()) return false;
   const requestedMethod = request.headers['access-control-request-method'];
   return typeof requestedMethod === 'string' && requestedMethod.trim().length > 0;
 }
@@ -493,7 +548,7 @@ function writeJsonClientError(
  * inbound request timeout a JSON `408 request_timeout` body instead of the
  * generic "Client Timeout" payload.
  */
-export function proxyClientErrorHandler(error: ConnectionError, socket: Socket): void {
+export function proxyClientErrorHandler(error: NodeJS.ErrnoException, socket: Socket): void {
   if (error.code === 'ECONNRESET' || socket.destroyed) return;
   if (error.code === 'ERR_HTTP_REQUEST_TIMEOUT') {
     writeJsonClientError(socket, 408, 'Request Timeout', {
@@ -526,10 +581,17 @@ export function proxyClientErrorHandler(error: ConnectionError, socket: Socket):
  */
 export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   const { verifier, upstream } = options;
-  const forwardHeaders = options.forwardHeaders;
-  const cors = normalizeCors(options.cors);
-  const circuitBreaker = options.circuitBreaker ?? new CircuitBreaker({threshold: options.circuitBreakerThreshold, cooldownMs: options.circuitBreakerCooldownMs, clock: options.clock});
   const fetchImpl: typeof fetch = options.fetchImpl ?? globalThis.fetch;
+  const cors = normalizeCors(options.cors);
+  const forwardHeaders = options.forwardHeaders;
+  const forwardTraceHeaders = options.forwardTraceHeaders === true;
+  const circuitBreaker =
+    options.circuitBreaker ??
+    new CircuitBreaker({
+      threshold: options.circuitBreakerThreshold,
+      cooldownMs: options.circuitBreakerCooldownMs,
+      clock: options.clock,
+    });
   const forwardAuthorization = options.forwardAuthorization === true;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const verificationRetryAfterSeconds = Math.max(
@@ -560,13 +622,39 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   });
 
   const maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
+  const responseHeaderTimeoutMs =
+    options.responseHeaderTimeoutMs ?? DEFAULT_RESPONSE_HEADER_TIMEOUT_MS;
   let upstreamSlots = 0;
 
   let inFlightRequests = 0;
   const drainWaiters = new Set<() => void>();
+  const settleInFlight = new WeakMap<FastifyRequest, () => void>();
+
+  /** Stores the resolved traceparent per request when forwardTraceHeaders is on. */
+  const requestTraceparent = new WeakMap<FastifyRequest['raw'], string>();
+  const responseByteCounts = new WeakMap<FastifyRequest['raw'], number>();
 
   app.addHook('onRequest', async (request, reply) => {
     inFlightRequests += 1;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      request.raw.socket.off('close', settle);
+      reply.raw.off('close', settle);
+      reply.raw.off('finish', settle);
+      inFlightRequests -= 1;
+      if (inFlightRequests <= 0) {
+        for (const waiter of drainWaiters) {
+          waiter();
+        }
+        drainWaiters.clear();
+      }
+    };
+    settleInFlight.set(request, settle);
+    request.raw.socket.once('close', settle);
+    reply.raw.once('close', settle);
+    reply.raw.once('finish', settle);
     // Strip client-supplied x-keylease-* headers before verification runs.
     for (const key of Object.keys(request.headers)) {
       if (key.toLowerCase().startsWith('x-keylease-')) {
@@ -583,11 +671,9 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     return payload;
   });
 
-  const streamedBytes = new WeakMap<FastifyReply, number>();
   app.addHook('onResponse', async (request, reply) => {
-    // Streaming responses are counted as chunks pass; no response body is buffered.
     const requestBytes = Number(request.headers['content-length'] ?? 0);
-    const responseBytes = streamedBytes.get(reply) ?? Number(reply.getHeader('content-length') ?? 0);
+    const responseBytes = responseByteCounts.get(request.raw) ?? 0;
     request.log.info(
       {
         requestId: request.id,
@@ -597,16 +683,13 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         requestBytes: Number.isFinite(requestBytes) ? requestBytes : 0,
         responseBytes: Number.isFinite(responseBytes) ? responseBytes : 0,
         durationMs: Math.round(reply.elapsedTime),
+        ...(requestTraceparent.has(request.raw)
+          ? { traceId: requestTraceparent.get(request.raw)!.split('-')[1] }
+          : {}),
       },
       'access',
     );
-    inFlightRequests -= 1;
-    if (inFlightRequests <= 0) {
-      for (const waiter of drainWaiters) {
-        waiter();
-      }
-      drainWaiters.clear();
-    }
+    settleInFlight.get(request)?.();
   });
 
   (app as unknown as { drainInFlight: () => Promise<void> }).drainInFlight = async () => {
@@ -619,9 +702,16 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     requestsTotal: 0,
     requestsAllowed: 0,
     requestsDenied: new Map<string, number>(),
+    requestsByOutcome: new Map<string, number>(),
     latencyBuckets: new Array(METRICS_LATENCY_BUCKETS.length).fill(0),
     latencySum: 0,
     latencyCount: 0,
+  };
+  const metricsServiceId =
+    options.metricsServiceId ?? verifier.serviceId ?? 'default';
+  const metricsServiceLabel = escapePrometheusLabelValue(metricsServiceId);
+  const recordOutcome = (outcome: string) => {
+    metrics.requestsByOutcome.set(outcome, (metrics.requestsByOutcome.get(outcome) ?? 0) + 1);
   };
 
   const recordLatency = (seconds: number) => {
@@ -655,11 +745,14 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     // A preflight is unauthenticated by design: answer it before verification,
     // in-flight accounting and quota, so no lease call is ever consumed.
     if (isCorsPreflight(request)) {
+      recordOutcome('preflight');
       return answerPreflight(request, reply, cors);
     }
     if (maxInFlight > 0 && upstreamSlots >= maxInFlight) {
+      recordOutcome('overloaded');
       return reply
         .code(503)
+        .header('cache-control', 'no-store')
         .header('retry-after', '1')
         .type('application/json; charset=utf-8')
         .send({
@@ -682,6 +775,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   ): Promise<FastifyReply> => {
     if (isUpgradeRequest(request)) {
       // Upgrades are never proxied; refuse before the lease is verified or charged.
+      recordOutcome('upgrade_required');
       return reply
         .code(426)
         .header('connection', 'Upgrade')
@@ -698,8 +792,10 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         'upstream_unavailable',
         (metrics.requestsDenied.get('upstream_unavailable') ?? 0) + 1,
       );
+      recordOutcome('upstream_unavailable');
       return reply
         .code(503)
+        .header('cache-control', 'no-store')
         .header('retry-after', String(circuitBreaker.getRetryAfterSeconds()))
         .type('application/json; charset=utf-8')
         .send({
@@ -714,11 +810,13 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         decision.reason,
         (metrics.requestsDenied.get(decision.reason) ?? 0) + 1,
       );
+      recordOutcome(decision.reason);
       request.log.info(
         { reason: decision.reason, url: request.url, requestId: request.id },
         'request denied by lease verifier',
       );
       const deniedReply = reply.code(decision.status).type('application/json; charset=utf-8');
+      applyNoCacheToErrorReply(deniedReply);
       if (decision.status === 503) {
         deniedReply.header('retry-after', String(verificationRetryAfterSeconds));
       } else if (decision.status === 429 && decision.retryAfter !== undefined) {
@@ -734,7 +832,6 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     const headers = buildUpstreamHeaders(request.headers, {
       forwardAuthorization,
       forwardHeaders,
-      allowedHeaders: options.allowedHeaders,
     });
     const payload =
       allowsBody(method) && Buffer.isBuffer(request.body) && request.body.length > 0
@@ -742,13 +839,50 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         : undefined;
     const clientAbortController = new AbortController();
     const socket = request.raw.socket;
-    const abortOnDisconnect = () => clientAbortController.abort();
+    let responseStream: Readable | undefined;
+    let upstreamResponseStream: Readable | undefined;
+    responseByteCounts.set(request.raw, 0);
+    const abortOnDisconnect = () => {
+      if (reply.raw.writableEnded) return;
+      clientAbortController.abort();
+      if (responseStream !== undefined && !responseStream.destroyed) {
+        responseStream.destroy();
+      }
+      if (upstreamResponseStream !== undefined && !upstreamResponseStream.destroyed) {
+        upstreamResponseStream.destroy();
+      }
+    };
+    const cleanup = () => {
+      socket.off('close', abortOnDisconnect);
+      reply.raw.off('close', abortOnDisconnect);
+      reply.raw.off('close', cleanup);
+      reply.raw.off('finish', cleanup);
+    };
     if (socket.destroyed) {
       abortOnDisconnect();
     } else {
       socket.once('close', abortOnDisconnect);
     }
+    reply.raw.once('close', abortOnDisconnect);
+    reply.raw.once('close', cleanup);
+    reply.raw.once('finish', cleanup);
     const timeoutSignal = requestTimeoutMs > 0 ? AbortSignal.timeout(requestTimeoutMs) : undefined;
+    const responseHeaderAbortController = new AbortController();
+    const upstreamSignals = [clientAbortController.signal];
+    if (timeoutSignal !== undefined) upstreamSignals.push(timeoutSignal);
+    if (responseHeaderTimeoutMs > 0) {
+      upstreamSignals.push(responseHeaderAbortController.signal);
+    }
+
+    // Resolve the traceparent for this request (validate inbound or generate).
+    let traceparentValue: string | undefined;
+    if (forwardTraceHeaders) {
+      const inbound = Array.isArray(request.headers['traceparent'])
+        ? request.headers['traceparent'][0]
+        : request.headers['traceparent'];
+      traceparentValue = validateTraceparent(inbound) ?? generateTraceparent();
+      requestTraceparent.set(request.raw, traceparentValue);
+    }
 
     const init: ForwardedRequestInit = {
       method,
@@ -762,20 +896,32 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         'x-forwarded-proto': request.protocol,
         'x-keylease-lease-id': decision.lease.leaseId,
         'x-keylease-calls-remaining': String(decision.remainingCalls),
+        ...(traceparentValue !== undefined ? { traceparent: traceparentValue } : {}),
+        ...(forwardTraceHeaders && typeof request.headers['tracestate'] === 'string'
+          ? { tracestate: request.headers['tracestate'] }
+          : {}),
       },
       body: payload,
-      signal:
-        timeoutSignal === undefined
-          ? clientAbortController.signal
-          : AbortSignal.any([timeoutSignal, clientAbortController.signal]),
+      signal: AbortSignal.any(upstreamSignals),
       redirect: 'manual',
     };
 
+    let responseStreaming = false;
     try {
       if (clientAbortController.signal.aborted) return reply;
 
       const startTime = performance.now();
       let response: Response;
+      const responseHeaderTimer =
+        responseHeaderTimeoutMs > 0
+          ? setTimeout(
+              () =>
+                responseHeaderAbortController.abort(
+                  new DOMException('upstream response headers timed out', 'TimeoutError'),
+                ),
+              responseHeaderTimeoutMs,
+            )
+          : undefined;
       try {
         response = await fetchImpl(target, init);
         if (response.status >= 500) {
@@ -792,6 +938,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         const timedOut =
           error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
         request.log.error({ err: error, target }, 'upstream request failed');
+        recordOutcome(timedOut ? 'gateway_timeout' : 'bad_gateway');
         return reply
           .code(timedOut ? 504 : 502)
           .type('application/json; charset=utf-8')
@@ -799,11 +946,17 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
             error: timedOut ? 'gateway_timeout' : 'bad_gateway',
             message: timedOut ? 'upstream did not respond in time' : 'upstream is unreachable',
           });
+      } finally {
+        if (responseHeaderTimer !== undefined) clearTimeout(responseHeaderTimer);
       }
 
       recordLatency((performance.now() - startTime) / 1000);
+      recordOutcome('allowed');
 
       reply.code(response.status);
+      if (response.statusText) {
+        reply.raw.statusMessage = response.statusText;
+      }
       copyResponseHeaders(reply, response.headers);
       reply.header(REQUEST_ID_HEADER, request.id);
       reply.header('x-keylease-lease-id', decision.lease.leaseId);
@@ -819,49 +972,24 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         reply.type('application/octet-stream');
       }
 
-      const webStream = response.body;
-      const cancelUpstream = () => {
-        try {
-          webStream.cancel().catch(() => {});
-        } catch {
-          // stream might already be closed/cancelled
-        }
-      };
-
+      upstreamResponseStream = Readable.fromWeb(response.body as WebReadableStream);
+      responseStream = upstreamResponseStream.pipe(
+        new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            const current = responseByteCounts.get(request.raw) ?? 0;
+            responseByteCounts.set(request.raw, current + chunk.byteLength);
+            callback(null, chunk);
+          },
+        }),
+      );
       if (clientAbortController.signal.aborted) {
-        cancelUpstream();
+        responseStream.destroy();
         return reply;
       }
-      clientAbortController.signal.addEventListener('abort', cancelUpstream, { once: true });
-      request.raw.once('close', () => {
-        if (!reply.raw.writableEnded) {
-          cancelUpstream();
-          clientAbortController.abort();
-        }
-      });
-      reply.raw.once('close', () => {
-        if (!reply.raw.writableEnded) {
-          cancelUpstream();
-          clientAbortController.abort();
-        }
-      });
-      reply.raw.once('finish', () => {
-        socket.off('close', abortOnDisconnect);
-      });
-
-      const nodeStream = Readable.fromWeb(webStream as WebReadableStream);
-      const counted = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          streamedBytes.set(reply, (streamedBytes.get(reply) ?? 0) + chunk.byteLength);
-          callback(null, chunk);
-        },
-      });
-      nodeStream.on('error', error => counted.destroy(error));
-      counted.on('close', () => nodeStream.destroy());
-      return reply.send(nodeStream.pipe(counted));
-    } catch (error) {
-      socket.off('close', abortOnDisconnect);
-      throw error;
+      responseStreaming = true;
+      return reply.send(responseStream);
+    } finally {
+      if (!responseStreaming) cleanup();
     }
   };
 
@@ -888,9 +1016,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     app.get('/metrics', async (_request, reply) => {
       const verifierStats = verifier.stats();
       const lines: string[] = [
-        '# HELP keylease_requests_total Total number of proxy requests received',
+        '# HELP keylease_requests_total Total number of proxy requests by service and outcome',
         '# TYPE keylease_requests_total counter',
-        `keylease_requests_total ${metrics.requestsTotal}`,
+      ];
+      for (const [outcome, count] of metrics.requestsByOutcome.entries()) {
+        lines.push(
+          `keylease_requests_total{service="${metricsServiceLabel}",outcome="${escapePrometheusLabelValue(outcome)}"} ${count}`,
+        );
+      }
+      lines.push(
         '',
         '# HELP keylease_requests_allowed_total Total number of requests allowed by lease verifier',
         '# TYPE keylease_requests_allowed_total counter',
@@ -898,7 +1032,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         '',
         '# HELP keylease_requests_denied_total Total number of requests denied by reason',
         '# TYPE keylease_requests_denied_total counter',
-      ];
+      );
       for (const [reason, count] of metrics.requestsDenied.entries()) {
         lines.push(`keylease_requests_denied_total{error="${reason}"} ${count}`);
       }
@@ -926,6 +1060,27 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         `keylease_upstream_latency_seconds_count ${metrics.latencyCount}`,
         '',
       );
+      if (options.quotaSink !== undefined) {
+        const qs = options.quotaSink.stats();
+        lines.push(
+          '# HELP keylease_quota_flush_successes_total Total successful on-chain quota commits',
+          '# TYPE keylease_quota_flush_successes_total counter',
+          `keylease_quota_flush_successes_total ${qs.flushSuccesses}`,
+          '',
+          '# HELP keylease_quota_flush_failures_total Total failed on-chain quota commits',
+          '# TYPE keylease_quota_flush_failures_total counter',
+          `keylease_quota_flush_failures_total ${qs.flushFailures}`,
+          '',
+          '# HELP keylease_quota_pending_calls Calls buffered and not yet committed on-chain',
+          '# TYPE keylease_quota_pending_calls gauge',
+          `keylease_quota_pending_calls ${qs.pendingCalls}`,
+          '',
+          '# HELP keylease_quota_pending_leases Distinct leases with calls pending in the current batch',
+          '# TYPE keylease_quota_pending_leases gauge',
+          `keylease_quota_pending_leases ${qs.pendingLeases}`,
+          '',
+        );
+      }
       return reply
         .code(200)
         .type('text/plain; version=0.0.4; charset=utf-8')
