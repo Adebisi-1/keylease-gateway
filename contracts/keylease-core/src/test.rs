@@ -125,24 +125,22 @@ fn init_is_one_time_and_exposes_config() {
 }
 
 #[test]
-fn version_matches_the_crate_version() {
-    let h = setup();
+fn version_matches_crate_version_and_is_semver_before_init() {
     assert_eq!(CONTRACT_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        h.client.version(),
-        String::from_str(&h.env, CONTRACT_VERSION)
-    );
-}
 
-#[test]
-fn version_is_readable_before_init() {
     let env = Env::default();
     let contract_id = env.register(KeyleaseCore, ());
     let client = KeyleaseCoreClient::new(&env, &contract_id);
     assert_eq!(
         client.version(),
-        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+        String::from_str(&env, CONTRACT_VERSION)
     );
+
+    let version_parts: std::vec::Vec<_> = CONTRACT_VERSION.split('.').collect();
+    assert_eq!(version_parts.len(), 3);
+    assert!(version_parts.iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }));
 }
 
 #[test]
