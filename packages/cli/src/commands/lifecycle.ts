@@ -10,9 +10,10 @@
  * * `revoke` is consumer-authorised and returns the unused calls immediately.
  */
 import type { Keypair } from '@stellar/stellar-sdk';
-import { ContractCallError, SorobanClient, type LeaseState } from '../client/soroban.js';
-import { parseConsumerSecret, type TransactionArgs } from './lease.js';
+import { ContractCallError, LeaseNotFoundError, SorobanClient, type LeaseState } from '../client/soroban.js';
+import { parseConsumerSecret, type NetworkArgs, type TransactionArgs } from './lease.js';
 import type { CliIo } from '../index.js';
+import type { Logger } from '../logger.js';
 import { CliError } from '../errors.js';
 
 export interface SettleArgs extends TransactionArgs {
@@ -43,19 +44,31 @@ export interface ReleaseArgs extends NetworkArgs {
 export interface SettleDeps {
   createClient?: (args: SettleArgs) => Pick<SorobanClient, 'settle'>;
   readSecretFromStdin?: () => Promise<string>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
+}
+
+export interface UseCallDeps {
+  createClient?: (args: UseCallArgs) => Pick<SorobanClient, 'useCalls'>;
 }
 
 export interface RevokeDeps {
   createClient?: (args: RevokeArgs) => Pick<SorobanClient, 'revoke'>;
   readSecretFromStdin?: () => Promise<string>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
-function defaultClient(args: TransactionArgs): SorobanClient {
+export interface ReleaseDeps {
+  createClient?: (args: ReleaseArgs) => Pick<SorobanClient, 'release'>;
+}
+
+function defaultClient(args: TransactionArgs, logger?: Logger): SorobanClient {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  }, undefined, { fee: args.fee, timeout: args.timeout });
+  }, undefined, { fee: args.fee, timeout: args.timeout, logger });
 }
 
 export function renderLeaseOutcome(
@@ -167,6 +180,79 @@ async function runLifecycleBatch(
   return results.some((result) => result.status === 'failed') ? 1 : 0;
 }
 
+/**
+ * Translates a failed `use_call` into operator guidance. Only the account the
+ * contract was initialised with may commit calls, so an auth failure and the
+ * contract's `Unauthorized` variant both deserve an explicit message.
+ */
+export function describeUseCallError(error: unknown, leaseId: string): string | null {
+  if (error instanceof ContractCallError) {
+    switch (error.code) {
+      case 14:
+        return 'the signer is not the registered gateway for this contract (Unauthorized); pass the gateway account\'s --secret';
+      case 7:
+        return `lease ${leaseId} has expired; calls can no longer be committed`;
+      case 6:
+        return `lease ${leaseId} is no longer active (revoked or settled)`;
+      case 5:
+        return `lease ${leaseId} was not found on chain`;
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const detail = error instanceof ContractCallError ? error.detail : '';
+  if (/unauthori[sz]ed|require_auth|not authorized|auth(?:entication)?[ _-]?fail/i.test(`${message} ${detail}`)) {
+    return 'the signer is not the registered gateway for this contract; pass the gateway account\'s --secret';
+  }
+  return null;
+}
+
+/**
+ * `keylease use-call --lease <id> --count <n> --secret <gateway-key>`
+ *
+ * Manually commits served calls on chain. This spends quota without serving a
+ * call and is intended for reconciling after a proxy outage.
+ */
+export async function useCallCommand(
+  args: UseCallArgs,
+  io: CliIo,
+  deps: UseCallDeps = {},
+): Promise<number> {
+  const gateway: Keypair = parseConsumerSecret(args.secret);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+
+  let lease: LeaseState;
+  try {
+    lease = await client.useCalls(args.lease, args.count, gateway);
+  } catch (error) {
+    const guidance = describeUseCallError(error, args.lease);
+    if (guidance !== null) throw new Error(guidance);
+    throw error;
+  }
+
+  if (args.json) {
+    io.out(
+      JSON.stringify(
+        {
+          lease_id: lease.leaseId,
+          committed: args.count,
+          calls_used: lease.callsUsed,
+          calls_limit: lease.callsLimit,
+          remaining_calls: Math.max(0, lease.callsLimit - lease.callsUsed),
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+
+  io.out(`Committed ${args.count} call${args.count === 1 ? '' : 's'} on lease ${lease.leaseId}`);
+  io.out(`  service     : ${lease.service}`);
+  io.out(`  calls used  : ${lease.callsUsed}/${lease.callsLimit}`);
+  io.out(`  remaining   : ${Math.max(0, lease.callsLimit - lease.callsUsed)}`);
+  return 0;
+}
+
 /** `keylease settle --lease <id>[,<id>...] --secret <key>` */
 export async function settleCommand(
   args: SettleArgs,
@@ -175,7 +261,7 @@ export async function settleCommand(
 ): Promise<number> {
   const leaseIds = normalizeLeaseIds(args.lease);
   const signer = parseConsumerSecret(args.secret);
-  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args, deps.logger);
   return runLifecycleBatch('settled', args, leaseIds, signer, io, (leaseId, signer) =>
     client.settle(leaseId, signer),
   );
@@ -189,7 +275,7 @@ export async function revokeCommand(
 ): Promise<number> {
   const leaseIds = normalizeLeaseIds(args.lease);
   const signer = parseConsumerSecret(args.secret);
-  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args, deps.logger);
   return runLifecycleBatch('revoked', args, leaseIds, signer, io, (leaseId, signer) =>
     client.revoke(leaseId, signer),
   );

@@ -10,6 +10,7 @@ import {
   encodeLeaseState,
   type Transaction,
   validateRpcUrl,
+  validateServiceId,
   type LeaseState,
   type SorobanRpc,
 } from './soroban.js';
@@ -99,6 +100,18 @@ describe('validateRpcUrl', () => {
   });
 });
 
+describe('validateServiceId', () => {
+  it('rejects whitespace-only ids and leading or trailing whitespace', () => {
+    for (const invalid of ['', '   ', ' hello', 'trailing ', ' \t ', 'hello world']) {
+      expect(() => validateServiceId(invalid)).toThrow();
+    }
+  });
+
+  it('accepts a valid id with an internal dash', () => {
+    expect(() => validateServiceId('weather-api')).not.toThrow();
+  });
+});
+
 describe('parseLeaseState', () => {
   it('round-trips the contract struct layout', () => {
     const parsed = parseLeaseState(encodeLeaseState(LEASE), LEASE.leaseId);
@@ -154,7 +167,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 3) {
             const error = new Error('429 Too Many Requests');
-            (error as any).status = 429;
+            (error as Error & { status?: number; retryAfter?: number }).status = 429;
             throw error;
           }
           return {
@@ -188,12 +201,12 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts === 1) {
             const error = new Error('500 Internal Server Error');
-            (error as any).status = 500;
+            (error as Error & { status?: number; retryAfter?: number }).status = 500;
             throw error;
           }
           if (attempts === 2) {
             const error = new Error('503 Service Unavailable');
-            (error as any).status = 503;
+            (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
           return {
@@ -284,7 +297,7 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           const error = new Error('400 Bad Request');
-          (error as any).status = 400;
+          (error as Error & { status?: number; retryAfter?: number }).status = 400;
           throw error;
         },
       } as unknown as SorobanRpc;
@@ -308,8 +321,8 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 2) {
             const error = new Error('429 Too Many Requests');
-            (error as any).status = 429;
-            (error as any).retryAfter = 2;
+            (error as Error & { status?: number; retryAfter?: number }).status = 429;
+            (error as Error & { status?: number; retryAfter?: number }).retryAfter = 2;
             throw error;
           }
           return {
@@ -348,7 +361,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 8) {
             const error = new Error('503 Service Unavailable');
-            (error as any).status = 503;
+            (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
           return {
@@ -387,7 +400,7 @@ describe('getLeaseState', () => {
       const server = {
         simulateTransaction: async () => {
           const error = new Error('503 Service Unavailable');
-          (error as any).status = 503;
+          (error as Error & { status?: number; retryAfter?: number }).status = 503;
           throw error;
         },
       } as unknown as SorobanRpc;
@@ -445,6 +458,9 @@ describe('transaction envelope options', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
 describe('mapContractError', () => {
   it('maps error code 1 (AlreadyInitialized)', () => {
     const msg = mapContractError(1);
@@ -584,5 +600,121 @@ describe('SorobanClient.listServices', () => {
     });
     const services = await client.listServices(0, 10);
     expect(services).toEqual(['service-a', 'service-b']);
+  });
+});
+
+describe('SorobanClient.fromEnv', () => {
+  const VALID_CONTRACT_A = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
+  const VALID_CONTRACT_B = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4';
+
+  function fakeServerFactory() {
+    const urls: string[] = [];
+    const server = {
+      simulateTransaction: async () => ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 1,
+        events: [],
+        result: { retval: nativeToScVal(['weather-api']) },
+      }),
+    } as unknown as SorobanRpc;
+    return {
+      urls,
+      factory: (url: string): SorobanRpc => {
+        urls.push(url);
+        return server;
+      },
+    };
+  }
+
+  it('accepts KEYLEASE_CONTRACT_ID alone without making network calls', async () => {
+    const { urls, factory } = fakeServerFactory();
+    const client = SorobanClient.fromEnv({ KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A }, factory);
+    expect(urls).toEqual(['https://soroban-testnet.stellar.org']);
+    expect(await client.listServices()).toEqual(['weather-api']);
+  });
+
+  it('accepts legacy KEYLEASE_CONTRACT alias alone', async () => {
+    const { urls, factory } = fakeServerFactory();
+    const client = SorobanClient.fromEnv({ KEYLEASE_CONTRACT: VALID_CONTRACT_B }, factory);
+    expect(urls).toEqual(['https://soroban-testnet.stellar.org']);
+    expect(await client.listServices()).toEqual(['weather-api']);
+  });
+
+  it('prefers KEYLEASE_CONTRACT_ID when both contract env vars are set', () => {
+    const { factory } = fakeServerFactory();
+    const client = SorobanClient.fromEnv(
+      {
+        KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+        KEYLEASE_CONTRACT: 'NOT-A-VALID-CONTRACT',
+      },
+      factory,
+    );
+    expect(client).toBeInstanceOf(SorobanClient);
+  });
+
+  it('names KEYLEASE_CONTRACT_ID when KEYLEASE_CONTRACT_ID is malformed', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT_ID: consumer.publicKey(), // G-address instead of C-contract
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_CONTRACT_ID.*not a valid contract address/);
+  });
+
+  it('names KEYLEASE_CONTRACT when KEYLEASE_CONTRACT is malformed', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT: 'not-a-valid-contract-id',
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_CONTRACT.*not a valid contract address/);
+  });
+
+  it('throws naming KEYLEASE_CONTRACT_ID when both contract env vars are missing', () => {
+    const { factory } = fakeServerFactory();
+    expect(() => SorobanClient.fromEnv({}, factory)).toThrow(/KEYLEASE_CONTRACT_ID is not set/);
+  });
+
+  it('throws naming KEYLEASE_RPC_URL when KEYLEASE_RPC_URL is empty or whitespace', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+          KEYLEASE_RPC_URL: '',
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_RPC_URL is not set/);
+
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+          KEYLEASE_RPC_URL: '   ',
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_RPC_URL is not set/);
+  });
+
+  it('throws naming KEYLEASE_NETWORK when network is unknown', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_NETWORK: 'futurenet',
+          KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_NETWORK/);
   });
 });
