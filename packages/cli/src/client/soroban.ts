@@ -367,6 +367,15 @@ export interface ErrorMessage {
   nextStep: string;
 }
 
+/** Numeric ABI: 1–14 verified against the deployed testnet WASM; later entries are additive source ABI. */
+export const CONTRACT_ERROR_VARIANTS = {
+  AlreadyInitialized: 1, NotInitialized: 2, UnknownService: 3, ServiceInactive: 4,
+  LeaseNotFound: 5, LeaseInactive: 6, LeaseExpired: 7, LeaseNotSettleable: 8,
+  AlreadySettled: 9, InvalidCalls: 10, InvalidDuration: 11, InvalidPrice: 12,
+  InvalidAmount: 13, Unauthorized: 14, InvalidConsumer: 15, BatchTooLarge: 16,
+  InvalidService: 17, SameAdminAndGateway: 18, Paused: 19,
+} as const;
+
 export function mapContractError(code: number | null): ErrorMessage {
   switch (code) {
     case 1:
@@ -439,6 +448,16 @@ export function mapContractError(code: number | null): ErrorMessage {
         message: 'Operation not authorized',
         nextStep: 'You do not have permission for this operation. Check that you are using the correct account.',
       };
+    case 15:
+      return { message: 'The contract cannot be its own lease consumer', nextStep: 'Use the funded consumer account that will own the lease and receive refunds.' };
+    case 16:
+      return { message: 'Settlement batch exceeds the contract limit', nextStep: 'Submit at most 50 lease IDs in each settle_many invocation.' };
+    case 17:
+      return { message: 'Invalid service identifier', nextStep: 'Use 1–64 ASCII letters, digits, hyphens, underscores or dots.' };
+    case 18:
+      return { message: 'Admin and gateway must be different accounts', nextStep: 'Initialize with separate administrative and quota-committing accounts.' };
+    case 19:
+      return { message: 'New leases are paused by the administrator', nextStep: 'Contact the operator; existing leases can still be served, revoked and settled.' };
     default:
       return {
         message: 'An unknown contract error occurred',

@@ -139,14 +139,9 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     flags: ['--prune', '--json', '--help'],
   },
   {
-    name: 'export-sessions',
-    summary: 'Export non-expired stored sessions as JSON',
-    flags: ['--include-tokens', '--output', '--json', '--help'],
-  },
-  {
-    name: 'import-sessions',
-    summary: 'Validate and merge exported sessions from a JSON file',
-    flags: ['--file', '--replace', '--json', '--help'],
+    name: 'doctor',
+    summary: 'Check config, session store, RPC reachability and contract existence',
+    flags: ['--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'completions',

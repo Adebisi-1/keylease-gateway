@@ -47,6 +47,11 @@ import {
   type CompletionsArgs,
 } from './commands/completions.js';
 import {
+  doctorCommand,
+  type DoctorArgs,
+  type DoctorDeps,
+} from './commands/doctor.js';
+import {
   loadConfigFile,
   resolveConfig,
   type KeyleaseConfigFile,
@@ -86,9 +91,8 @@ export type CommandName =
   | 'release'
   | 'whoami'
   | 'sessions'
-  | 'export-sessions'
-  | 'import-sessions'
-  | 'completions';
+  | 'completions'
+  | 'doctor';
 
 export type Invocation =
   | { command: 'help' }
@@ -103,8 +107,7 @@ export type Invocation =
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'sessions'; args: SessionsArgs }
-  | { command: 'export-sessions'; args: ExportSessionsArgs }
-  | { command: 'import-sessions'; args: ImportSessionsArgs }
+  | { command: 'doctor'; args: DoctorArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
 export interface RunDeps {
@@ -118,8 +121,7 @@ export interface RunDeps {
   release?: unknown;
   whoami?: WhoamiDeps;
   sessions?: SessionsDeps;
-  'export-sessions'?: ExportSessionsDeps;
-  'import-sessions'?: ImportSessionsDeps;
+  doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
   /** Environment consulted for `KEYLEASE_*` config (default: `process.env`). */
@@ -228,6 +230,7 @@ const KNOWN_COMMANDS = [
   'release',
   'whoami',
   'sessions',
+  'doctor',
   'completions',
   'help',
   'version',
@@ -479,8 +482,8 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       ensureNoPositionals(positionals);
       const dryRun = values['dry-run'] === true;
       const secret = optionalString(values, 'secret');
-      const duration = requireDuration(values);
       const calls = requirePositiveInt(values, 'calls');
+      const duration = requireDuration(values);
       if (calls > MAX_CALLS) {
         throw new CliError(`--calls cannot exceed ${MAX_CALLS}, got ${calls}`, 'invalid_option');
       }
@@ -490,7 +493,9 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           'invalid_option',
         );
       }
-      const indexTimeoutMs = parseIndexTimeoutMs(values);
+      if (!dryRun && secret === undefined) {
+        throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
+      }
       const args: AcquireArgs = {
         ...transactionArgs(values),
         service: serviceFrom(values, options),
@@ -641,24 +646,12 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         args: { prune: values.prune === true, json: values.json === true },
       };
     }
-    case 'export-sessions': {
+    case 'doctor': {
       ensureNoPositionals(positionals);
       return {
-        command: 'export-sessions',
+        command: 'doctor',
         args: {
-          includeTokens: values['include-tokens'] === true,
-          output: optionalString(values, 'output'),
-          json: values.json === true,
-        },
-      };
-    }
-    case 'import-sessions': {
-      ensureNoPositionals(positionals);
-      return {
-        command: 'import-sessions',
-        args: {
-          file: requireString(values, 'file'),
-          replace: values.replace === true,
+          ...networkArgs(values),
           json: values.json === true,
         },
       };
@@ -709,23 +702,22 @@ Usage:
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
   ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
 Commands:
-  acquire          Prepay a lease in keylease-core escrow and mint a session bearer token
-  quote            Quote call prices for a service or every registered service (--all)
-  env              Write the temporary session keys of an acquired lease into a local .env
-  status           Inspect an on-chain lease, or verify a session token offline
-  settle           Settle an expired/exhausted lease: pay the provider, refund the consumer
-  revoke           End a lease early and refund its unused calls
-  use-call         Commit served calls on chain as the registered gateway
-  release          Release an expired lease to claim the consumer refund
-  whoami           Show the resolved network, contract, consumer key and stored leases
-  sessions         List locally stored leases or prune expired entries
-  export-sessions  Export non-expired stored sessions to stdout or --output <path>
-  import-sessions  Validate and merge exported sessions from --file <path>
-  completions      Print a bash, zsh or fish completion script
+  acquire     Prepay a lease in keylease-core escrow and mint a session bearer token
+  env         Write the temporary session keys of an acquired lease into a local .env
+  status      Inspect an on-chain lease, or verify a session token offline
+  settle      Settle an expired/exhausted lease: pay the provider, refund the consumer
+  revoke      End a lease early and refund its unused calls
+  use-call    Commit served calls on chain as the registered gateway
+  release     Release an expired lease to claim the consumer refund
+  whoami      Show the resolved network, contract, consumer key and stored leases
+  sessions    List locally stored leases or prune expired entries
+  doctor      Check config, session store, RPC reachability and contract existence
+  completions Print a bash, zsh or fish completion script
 
 Options:
   --service <id>              Service identifier the lease is scoped to (default: .keyleaserc.json);
@@ -802,6 +794,9 @@ function invocationFlags(invocation: Invocation): InvocationFlags {
 
 /** Applies resolved network settings to commands that talk to Soroban RPC. */
 function withResolvedNetwork(invocation: Invocation, resolved: ResolvedConfig): Invocation {
+  // `doctor` resolves its own config so it can tell which settings were
+  // explicitly configured (and therefore whether to run network checks).
+  if (invocation.command === 'doctor') return invocation;
   if (!('args' in invocation) || !('network' in invocation.args)) return invocation;
   return {
     ...invocation,
@@ -837,21 +832,35 @@ export async function run(
     : noopLogger;
   const json = hasJsonFlag(argv);
   const quiet = argv.includes('--quiet');
-  const io: CliIo = quiet ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
+  const io: CliIo = quiet && !json ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
 
   let invocation: Invocation;
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
     } else {
-      const env = deps.environment ?? process.env;
-      const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
-      const defaults = resolveConfig({ env, file });
-      const parsed = parseArgv(argv, { defaultService: defaults.service });
-      invocation = withResolvedNetwork(
-        parsed,
-        resolveConfig({ flags: invocationFlags(parsed), env, file }),
-      );
+      // `doctor` reports config problems as failed checks instead of exiting
+      // before it can print them, so it parses and resolves config itself.
+      // Try a config-free parse first; commands that need a file default (for
+      // example `env` without `--service`) fall through to the normal path.
+      let standalone: Invocation | undefined;
+      try {
+        standalone = parseArgv(argv);
+      } catch {
+        // Not parseable without config defaults; use the normal path below.
+      }
+      if (standalone?.command === 'doctor') {
+        invocation = standalone;
+      } else {
+        const env = deps.environment ?? process.env;
+        const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
+        const defaults = resolveConfig({ env, file });
+        const parsed = parseArgv(argv, { defaultService: defaults.service });
+        invocation = withResolvedNetwork(
+          parsed,
+          resolveConfig({ flags: invocationFlags(parsed), env, file }),
+        );
+      }
     }
   } catch (error) {
     if (error instanceof CliError) {
@@ -902,10 +911,13 @@ export async function run(
         return await whoamiCommand(invocation.args, io, deps.whoami);
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
-      case 'export-sessions':
-        return await exportSessionsCommand(invocation.args, io, deps['export-sessions']);
-      case 'import-sessions':
-        return await importSessionsCommand(invocation.args, io, deps['import-sessions']);
+      case 'doctor':
+        return await doctorCommand(invocation.args, io, {
+          cwd: deps.cwd,
+          env: deps.environment,
+          config: deps.config,
+          ...deps.doctor,
+        });
       case 'completions':
         return await completionsCommand(invocation.args, io);
     }

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { Keypair } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  resolveConsumerSecret,
+  quoteCommand,
   acquireCommand,
   ENV_MANAGED_KEYS,
   envCommand,
@@ -211,6 +213,7 @@ describe('acquireCommand', () => {
         store,
         createClient: () => ({
           quote: async () => 7_000,
+
           createLease: async (params) => {
             calls.push({
               service: params.service,
@@ -287,6 +290,8 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 10000,
+          getLeaseState: async () => ({ leaseId: 'lease-new', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 10, callsUsed: 0, pricePaid: 10000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-new', txHash: null }),
         }),
       },
@@ -330,6 +335,8 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 15000,
+          getLeaseState: async () => ({ leaseId: 'lease-1', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 15, callsUsed: 0, pricePaid: 15000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-1', txHash: 'new-hash' }),
         }),
       },
@@ -360,6 +367,7 @@ describe('acquireCommand', () => {
         store: memoryStore(),
         createClient: () => ({
           quote: async () => 2_000,
+
           createLease: async () => ({ leaseId: 'lease-json', txHash: 'beef' }),
           getLeaseState: async () => ({
             leaseId: 'lease-json',
@@ -949,6 +957,7 @@ describe('envCommand', () => {
     const { chmod } = await import('node:fs/promises');
     await chmod(target, 0o644);
 
+    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store, now: () => NOW_MS })).toBe(0);
     expect(
       await envCommand({ service: 'weather-api', file: target, json: false }, io, {
         store,
@@ -973,7 +982,7 @@ describe('envCommand', () => {
       {
         store,
         now: () => NOW_MS,
-        chmod: async () => {
+      chmod: async () => {
           throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         },
       },
@@ -1194,6 +1203,12 @@ describe('fileSessionStore', () => {
       }),
     );
 
+    await expect(fileSessionStore(dir).load()).resolves.toMatchObject({
+      'weather-api': [{ leaseId: 'lease-old' }],
+    });
+    const reloaded = await fileSessionStore(dir).load();
+    expect(reloaded['weather-api']).toHaveLength(1);
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-old');
     const legacy = await fileSessionStore(dir).load();
     expect(legacy['weather-api']).toHaveLength(1);
     expect(legacy['weather-api']?.[0]?.leaseId).toBe('lease-old');
