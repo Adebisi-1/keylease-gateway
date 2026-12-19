@@ -116,12 +116,6 @@ pub enum Error {
     Unauthorized = 14,
     /// `create_lease` was called with the contract itself as consumer.
     InvalidConsumer = 15,
-    /// `init` rejects identical admin and gateway addresses.
-    SameAdminAndGateway = 16,
-    /// `create_lease` was blocked by the admin's emergency pause.
-    Paused = 17,
-    /// `register_service` was called with an invalid service id.
-    InvalidService = 18,
     /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
     BatchTooLarge = 16,
     /// Service id is empty, longer than `MAX_SERVICE_LEN` or has a byte

@@ -76,28 +76,6 @@ export interface CircuitBreakerOptions {
   clock?: () => number;
 }
 
-export interface CorsOptions {
-  allowedOrigins?: string[];
-  allowedHeaders?: string[];
-  allowedMethods?: string[];
-  allowCredentials?: boolean;
-  maxAgeSeconds?: number;
-}
-
-interface ResolvedCorsOptions {
-  allowedOrigins: string[];
-  allowedHeaders: string[];
-  allowedMethods: string[];
-  allowCredentials: boolean;
-  maxAgeSeconds: number;
-}
-
-const DEFAULT_CORS_ALLOWED_HEADERS = ['authorization', 'content-type', 'x-request-id'];
-const DEFAULT_CORS_ALLOWED_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
-const CORS_EXPOSED_HEADERS = ['x-request-id', 'x-keylease-lease-id', 'x-keylease-calls-remaining'];
-const DROPPED_RESPONSE_HEADERS = new Set(['content-encoding']);
-const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
-
 export class CircuitBreaker {
   readonly threshold: number;
   readonly cooldownMs: number;
@@ -350,7 +328,6 @@ export function buildUpstreamHeaders(
     allowedHeaders?: ReadonlySet<string> | string[];
     forwardAuthorization?: boolean;
     forwardHeaders?: Iterable<string> | undefined;
-    allowedHeaders?: ReadonlySet<string> | string[];
   } = {},
 ): Record<string, string> {
   const extraHeaders = options.forwardHeaders
@@ -367,19 +344,18 @@ export function buildUpstreamHeaders(
     if (lower.startsWith('x-keylease-')) continue;
     // Forwarding metadata is rebuilt by the proxy from trusted values only.
     if (lower.startsWith('x-forwarded-')) continue;
-    if (allowlist !== undefined && !allowlist.has(lower)) continue;
     if (lower === 'authorization') {
       if (options.forwardAuthorization === true) {
         out[lower] = Array.isArray(value) ? value.join(', ') : value;
       }
       continue;
     }
-    if (
-      isAllowedForwardHeader(lower, extraHeaders) &&
-      (allowlist === undefined || allowlist.has(lower))
-    ) {
-      out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
+    if (allowlist !== undefined) {
+      if (!allowlist.has(lower)) continue;
+    } else if (!isAllowedForwardHeader(lower, extraHeaders)) {
+      continue;
     }
+    out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
   }
   return out;
 }
@@ -412,8 +388,15 @@ function allowsBody(method: string): boolean {
 export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void {
   const setCookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
   const accumulated = new Map<string, string[]>();
+  let encoded = false;
+  let contentLength: string | undefined;
   for (const [key, value] of headers) {
     const lower = key.toLowerCase();
+    if (lower === 'content-length') {
+      contentLength = value;
+      continue;
+    }
+    if (lower === 'content-encoding') encoded = true;
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
     if (DROPPED_RESPONSE_HEADERS.has(lower)) continue;
     if (lower === 'set-cookie') continue;
@@ -424,6 +407,9 @@ export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void
     } else {
       values.push(value);
     }
+  }
+  if (contentLength !== undefined && !encoded) {
+    accumulated.set('content-length', [contentLength]);
   }
   for (const [key, values] of accumulated) {
     reply.header(key, values.length === 1 ? values[0]! : values.join(', '));
@@ -601,16 +587,8 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       clock: options.clock,
     });
   const forwardAuthorization = options.forwardAuthorization === true;
-  const forwardHeaders = options.forwardHeaders;
+  const forwardTraceHeaders = options.forwardTraceHeaders === true;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const cors = normalizeCors(options.cors);
-  const circuitBreaker =
-    options.circuitBreaker ??
-    new CircuitBreaker({
-      threshold: options.circuitBreakerThreshold,
-      cooldownMs: options.circuitBreakerCooldownMs,
-      clock: options.clock,
-    });
   const verificationRetryAfterSeconds = Math.max(
     1,
     Math.ceil(Math.min(verifier.cacheTtlMs, 30_000) / 1_000),
@@ -965,6 +943,14 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
 
       if (!response.headers.has('content-type')) {
         reply.type('application/octet-stream');
+      }
+
+      if (response.headers.has('content-encoding')) {
+        const decoded = Buffer.from(await response.arrayBuffer());
+        if (clientAbortController.signal.aborted) return reply;
+        reply.header('content-length', String(decoded.byteLength));
+        responseStreaming = true;
+        return reply.send(decoded);
       }
 
       responseStream = Readable.fromWeb(response.body as WebReadableStream);
