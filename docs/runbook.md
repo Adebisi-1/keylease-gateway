@@ -804,172 +804,29 @@ an aborted connection). Nothing is refunded.
 
 ---
 
-## 6. Running behind nginx
+## 6. Watching contract upgrades
 
-The proxy speaks plain HTTP. In production, put it behind nginx (or another
-edge proxy) that terminates TLS, and tell the proxy to trust **only** that
-nginx for `x-forwarded-*`. A wrong trust setting lets any client choose the IP
-address the proxy logs and forwards upstream, simply by sending its own
-`X-Forwarded-For`.
+`upgrade(new_wasm_hash)` swaps the contract's code in place and publishes one
+`contract_updated` event in the same invocation:
 
-### 6.1 How the proxy uses forwarding headers
+| Part | Value |
+| --- | --- |
+| Topics | `(contract_updated, admin)`: the event name and the admin that signed |
+| Data | map `{ new_wasm_hash: BytesN<32>, previous_version: String }` |
 
-* `KEYLEASE_TRUST_PROXY` is passed to Fastify's `trustProxy`. When it is
-  `false` (the default), the client IP, host and scheme come from the socket and
-  every inbound `x-forwarded-*` header is ignored.
-* When the connecting peer is trusted, the proxy reads `X-Forwarded-For`
-  (client IP), `X-Forwarded-Host` (host) and `X-Forwarded-Proto` (scheme). It
-  walks `X-Forwarded-For` from the right and stops at the first address that is
-  not trusted, so entries a client prepended are never believed.
-* Before calling the upstream, the proxy **drops** every inbound
-  `x-forwarded-*` and `x-keylease-*` header, then sets `x-forwarded-for`,
-  `x-forwarded-host`, `x-forwarded-proto`, `x-keylease-lease-id` and
-  `x-keylease-calls-remaining` itself. Other headers are forwarded only if they
-  are on the allowlist (see the README's *Proxy configuration*), so
-  `X-Real-IP` and `Forwarded` never reach the upstream.
+`previous_version` is the contract version (`version()`, the crate version)
+of the code that ran the upgrade, so an indexer knows which version it was
+reading before the swap. The new code's version is whatever `version()`
+returns after the event. Before KeyLease 0.3.0 was finished the data was the
+bare `new_wasm_hash`; an indexer written against that shape must read the map.
 
-### 6.2 Example server block
+After an upgrade:
 
-The proxy and nginx run on the same host, and the proxy listens on loopback
-only, so nginx is the only way in. Replace `api.example.com` and the
-certificate paths, then check the file with `nginx -t` before reloading.
-
-```bash
-# Proxy environment
-HOST=127.0.0.1
-PORT=8080
-KEYLEASE_TRUST_PROXY=127.0.0.1
-```
-
-```nginx
-# /etc/nginx/conf.d/keylease.conf
-upstream keylease_proxy {
-    server 127.0.0.1:8080;
-    # Reused upstream connections. The proxy keeps idle sockets for 72 s
-    # (KEYLEASE_KEEP_ALIVE_TIMEOUT_MS), longer than nginx's 60 s
-    # keepalive_timeout, so nginx never reuses a socket the proxy has closed.
-    keepalive 32;
-}
-
-# Redirect plain HTTP to HTTPS.
-server {
-    listen 80;
-    listen [::]:80;
-    server_name api.example.com;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;                          # nginx >= 1.25.1; older: "listen 443 ssl http2;"
-    server_name api.example.com;
-
-    # TLS termination
-    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_session_cache   shared:SSL:10m;
-    ssl_session_timeout 1d;
-    add_header Strict-Transport-Security "max-age=31536000" always;
-
-    # Keep in step with KEYLEASE_MAX_BODY_BYTES (32 MiB by default), so oversized
-    # bodies get the proxy's JSON 413 rather than an nginx HTML page.
-    client_max_body_size 32m;
-
-    location / {
-        proxy_pass http://keylease_proxy;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";          # needed for upstream keepalive
-
-        # Headers nginx sets. Overwrite X-Forwarded-For with the real peer
-        # instead of appending ($proxy_add_x_forwarded_for), so nothing the
-        # client sent survives at the edge.
-        proxy_set_header Host              $host;
-        proxy_set_header X-Forwarded-For   $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host  $host;
-
-        # Headers to clear. Setting a header to "" makes nginx drop it.
-        proxy_set_header Forwarded                  "";
-        proxy_set_header X-Real-IP                  "";
-        proxy_set_header X-Forwarded-Port           "";
-        proxy_set_header X-Forwarded-Prefix         "";
-        proxy_set_header X-Keylease-Lease-Id        "";
-        proxy_set_header X-Keylease-Calls-Remaining "";
-
-        # Authorization (the lease bearer token) is passed through unchanged by
-        # default: do not clear it, the proxy needs it.
-
-        # Must exceed the proxy's per-request upstream timeout (15 s by default),
-        # so the proxy can answer 504 gateway_timeout before nginx gives up.
-        proxy_read_timeout 60s;
-    }
-}
-```
-
-The headers in the example do the following:
-
-| Header | nginx sends | Why |
-| --- | --- | --- |
-| `Host` | `$host` | The name the client asked for |
-| `X-Forwarded-For` | `$remote_addr` (overwritten) | The real client IP; a client-supplied value is discarded |
-| `X-Forwarded-Proto` | `$scheme` (`https`) | The proxy sees plain HTTP on loopback; this records the original scheme |
-| `X-Forwarded-Host` | `$host` | The original host for the proxy and the upstream |
-| `Forwarded`, `X-Real-IP`, `X-Forwarded-Port`, `X-Forwarded-Prefix` | cleared | Not used by the proxy; clearing them stops client values from riding along to anything that might read them later |
-| `X-Keylease-*` | cleared | Only the proxy may set these. See 6.4 |
-| `Authorization` | unchanged | Carries the lease token the proxy verifies |
-
-### 6.3 Choosing `KEYLEASE_TRUST_PROXY`
-
-| Deployment | Value | Notes |
-| --- | --- | --- |
-| nginx on the same host, proxy on `HOST=127.0.0.1` | `127.0.0.1` | Recommended. Add `::1` if nginx connects over IPv6 loopback |
-| nginx in another container or host on a private network | that network's address or CIDR, e.g. `172.18.0.0/16` | Do not publish the proxy's port to the internet |
-| nginx behind a CDN or load balancer | nginx's address plus the CDN/LB ranges | Use `$proxy_add_x_forwarded_for` in nginx instead of `$remote_addr`, so the CDN's entry is kept |
-| No edge proxy | `false` (default) | `x-forwarded-*` is ignored |
-
-Avoid `true` and hop counts (`1`): they trust whoever connects, so if the
-proxy port is ever reachable without going through nginx, any client can
-set its own IP. An explicit IP/CIDR list fails safe.
-
-### 6.4 Never forward client-supplied `x-keylease-*` headers
-
-`x-keylease-lease-id` and `x-keylease-calls-remaining` tell the upstream which
-lease paid for the call and how many calls are left. The upstream may use them
-for its own accounting or rate limiting, so they must only ever come from the
-proxy.
-
-* The proxy strips every inbound `x-keylease-*` header before forwarding, even
-  ones listed in `KEYLEASE_FORWARD_HEADERS`. Do not add them there anyway.
-* Do not let anything **between the proxy and the upstream** (a second nginx, a
-  service mesh) add or pass through `x-keylease-*` headers from the client.
-* Clearing them in nginx (above) means a misconfiguration elsewhere still cannot
-  let a client-chosen value through.
-
-### 6.5 Verify the setup
-
-```bash
-# 1. The proxy is not reachable directly from outside (expect a connection failure).
-curl -sS --max-time 5 http://api.example.com:8080/healthz
-
-# 2. TLS works and nginx reaches the proxy.
-curl -sS https://api.example.com/healthz
-
-# 3. Spoofed headers are ignored. Point the proxy at an upstream that logs
-#    request headers: x-forwarded-for must be "<your real IP>, 127.0.0.1" with
-#    no 6.6.6.6, and x-keylease-calls-remaining must be the proxy's value (not
-#    999999).
-curl -sS https://api.example.com/v1/weather \
-  -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" \
-  -H "X-Forwarded-For: 6.6.6.6" \
-  -H "X-Keylease-Calls-Remaining: 999999"
-```
-
-If step 3 shows only `127.0.0.1`, `KEYLEASE_TRUST_PROXY` is unset or does not
-match nginx's address. If `6.6.6.6` appears, nginx is appending to the client's
-header and the proxy trusts too much (`true`): overwrite with `$remote_addr`
-and use an explicit IP list.
+1. Read the event and check that `new_wasm_hash` is the hash you uploaded and
+   `previous_version` is the version you expected to replace.
+2. Run `version` (1.2) and confirm the proxy still starts against the new code.
+3. Treat a `contract_updated` event nobody announced as a compromised admin
+   key (see [SECURITY.md](../SECURITY.md#contract-upgrades)).
 
 ---
 
