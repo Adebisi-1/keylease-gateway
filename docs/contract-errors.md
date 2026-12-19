@@ -44,13 +44,17 @@ own CLI error code are listed under [Mapped by the CLI](#mapped-by-the-cli).
 | 10 | `InvalidCalls` | The call count is not valid | A zero call count, a `use_call` count of zero, or `extend_lease` with both amounts zero or a call limit that would overflow | Pass a positive call count |
 | 11 | `InvalidDuration` | The duration is not valid | A zero duration, or `extend_lease` pushing `expires_at` past its maximum | Pass a positive duration in seconds |
 | 12 | `InvalidPrice` | The price per call is not valid | `register_service` with a zero or negative price | The provider must register the service with a positive price |
-| 13 | `InvalidAmount` | The escrow amount is not valid | `price_per_call × calls` overflowed | Lower the call count |
+| 13 | `InvalidAmount` | The escrow amount is not valid | Checked arithmetic overflowed, including lease-id exhaustion | Check the contract state; contact the operator for exhausted ids |
 | 14 | `Unauthorized` | The caller is not allowed to make this change | A provider changing a service it does not own, or `accept_admin` with no pending handover | Sign with the account that owns the service or role. A missing signature is a host auth error, not this code |
 | 15 | `InvalidConsumer` | The consumer is the contract's own address | `create_lease` with the contract id as consumer | Pass a real Stellar account as the consumer |
 | 16 | `BatchTooLarge` | Too many lease ids in one batch | `settle_many` with more than `MAX_SETTLE_BATCH` (50) ids | Split the ids into batches of at most 50 |
 | 17 | `InvalidService` | The service id is not valid | Empty, longer than 64 bytes, or a byte outside `[A-Za-z0-9._-]` | Use 1–64 letters, digits, `.`, `_` or `-` |
 | 18 | `SameAdminAndGateway` | The gateway is the admin address | `init` or `set_gateway` passed the admin's address as the gateway | Use a distinct gateway account |
 | 19 | `Paused` | New leases are paused | The admin paused `create_lease` | Ask the admin to unpause, or wait until new leases are allowed |
+
+| 17 | `InvalidService` | The service id is not valid | Empty or malformed service id | Use a service id matching the documented service-id grammar |
+| 18 | `SameAdminAndGateway` | Admin and gateway must differ | `init` given the same address for both roles | Provide distinct admin and gateway accounts |
+| 19 | `Paused` | Lease creation is paused | Admin emergency pause is active | Wait for the admin to resume lease creation |
 
 ## What the CLI prints
 
@@ -76,8 +80,12 @@ own CLI error code are listed under [Mapped by the CLI](#mapped-by-the-cli).
 | 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 | 19 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 
+| 17 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 19 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+
 `mapContractError` has no entry for codes 15–19 yet, so the CLI prints its
-generic message for them. Use the codes table above for those codes.
+generic message for them. Use the codes table above for these variants.
 
 ## Checked locally or reported by the contract
 

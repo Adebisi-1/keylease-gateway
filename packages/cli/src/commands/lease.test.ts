@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { Keypair } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  resolveConsumerSecret,
+  quoteCommand,
   acquireCommand,
   ENV_MANAGED_KEYS,
   envCommand,
@@ -211,6 +213,7 @@ describe('acquireCommand', () => {
         store,
         createClient: () => ({
           quote: async () => 7_000,
+
           createLease: async (params) => {
             calls.push({
               service: params.service,
@@ -287,6 +290,8 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 10000,
+          getLeaseState: async () => ({ leaseId: 'lease-new', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 10, callsUsed: 0, pricePaid: 10000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-new', txHash: null }),
         }),
       },
@@ -330,6 +335,8 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 15000,
+          getLeaseState: async () => ({ leaseId: 'lease-1', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 15, callsUsed: 0, pricePaid: 15000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-1', txHash: 'new-hash' }),
         }),
       },
@@ -360,6 +367,7 @@ describe('acquireCommand', () => {
         store: memoryStore(),
         createClient: () => ({
           quote: async () => 2_000,
+
           createLease: async () => ({ leaseId: 'lease-json', txHash: 'beef' }),
           getLeaseState: async () => ({
             leaseId: 'lease-json',
@@ -949,6 +957,7 @@ describe('envCommand', () => {
     const { chmod } = await import('node:fs/promises');
     await chmod(target, 0o644);
 
+    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store, now: () => NOW_MS })).toBe(0);
     expect(
       await envCommand({ service: 'weather-api', file: target, json: false }, io, {
         store,
@@ -956,8 +965,10 @@ describe('envCommand', () => {
       }),
     ).toBe(0);
 
-    const mode = (await stat(target)).mode & 0o777;
-    expect(mode).toBe(0o600);
+    if (process.platform !== 'win32') {
+      const mode = (await stat(target)).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
   });
 
   it('does not fail the command when chmod is unsupported', async () => {
@@ -971,7 +982,7 @@ describe('envCommand', () => {
       {
         store,
         now: () => NOW_MS,
-        chmod: async () => {
+      chmod: async () => {
           throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         },
       },
@@ -1192,6 +1203,12 @@ describe('fileSessionStore', () => {
       }),
     );
 
+    await expect(fileSessionStore(dir).load()).resolves.toMatchObject({
+      'weather-api': [{ leaseId: 'lease-old' }],
+    });
+    const reloaded = await fileSessionStore(dir).load();
+    expect(reloaded['weather-api']).toHaveLength(1);
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-old');
     const legacy = await fileSessionStore(dir).load();
     expect(legacy['weather-api']).toHaveLength(1);
     expect(legacy['weather-api']?.[0]?.leaseId).toBe('lease-old');
@@ -1498,6 +1515,246 @@ describe('quoteCommand', () => {
         }),
       }),
     ).rejects.toMatchObject({ name: 'ContractCallError', method: 'quote', code: 3 });
+  });
+
+  it('pages through list_services, marks inactive services, continues on errors and supports JSON', async () => {
+    const pages: Array<{ start: number; limit: number }> = [];
+    const { io, out, err } = captureIo();
+
+    const code = await quoteCommand(
+      { all: true, calls: 2, json: false },
+      io,
+      {
+        pageSize: 2,
+        createClient: () => ({
+          listServices: async (start, limit) => {
+            pages.push({ start, limit });
+            if (start === 0) return ['alpha', 'beta'];
+            if (start === 2) return ['gamma', 'delta'];
+            return [];
+          },
+          getService: async (service) => ({
+            service,
+            provider: 'GP',
+            pricePerCall: 1_000_000,
+            active: service !== 'beta',
+          }),
+          quote: async (service) => {
+            if (service === 'gamma') {
+              throw new Error('service temporarily unavailable');
+            }
+            return service === 'alpha' ? 2_000_000 : 4_000_000;
+          },
+        }),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(pages).toEqual([
+      { start: 0, limit: 2 },
+      { start: 2, limit: 2 },
+      { start: 4, limit: 2 },
+    ]);
+    const text = out.join('\n');
+    expect(text).toContain('alpha: 2000000 (0.2 XLM)');
+    expect(text).toContain('beta: inactive (skipped)');
+    expect(text).toContain('delta: 4000000 (0.4 XLM)');
+    expect(err.join('\n')).toContain('gamma: service temporarily unavailable');
+
+    const jsonIo = captureIo();
+    expect(
+      await quoteCommand({ all: true, calls: 1, json: true }, jsonIo.io, {
+        pageSize: 2,
+        createClient: () => ({
+          listServices: async (start) => (start === 0 ? ['alpha', 'beta'] : []),
+          getService: async (service) => ({
+            service,
+            provider: 'GP',
+            pricePerCall: 1_000_000,
+            active: service !== 'beta',
+          }),
+          quote: async () => 1_000_000,
+        }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(jsonIo.out.join('\n'))).toEqual({
+      calls: 1,
+      asset: 'XLM',
+      services: [
+        { service: 'alpha', calls: 1, active: true, status: 'active', price: 1_000_000, amount: '0.1 XLM' },
+        { service: 'beta', calls: 1, active: false, status: 'inactive' },
+      ],
+      errors: [],
+    });
+  });
+
+  it('handles an empty service registry cleanly for quote --all', async () => {
+    const human = captureIo();
+    expect(
+      await quoteCommand({ all: true, calls: 1, json: false }, human.io, {
+        createClient: () => ({
+          listServices: async () => [],
+          quote: async () => 0,
+        }),
+      }),
+    ).toBe(0);
+    expect(human.out.join('\n')).toContain('No registered services found.');
+
+    const json = captureIo();
+    expect(
+      await quoteCommand({ all: true, calls: 3, json: true }, json.io, {
+        createClient: () => ({
+          listServices: async () => [],
+          quote: async () => 0,
+        }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(json.out.join('\n'))).toEqual({
+      calls: 3,
+      asset: 'XLM',
+      services: [],
+      errors: [],
+    });
+  });
+});
+
+describe('acquireCommand --wait-for-index', () => {
+  it('returns immediately without sleeping when the new lease is already visible', async () => {
+    const store = memoryStore();
+    const { io, out, err } = captureIo();
+    const sleepCalls: number[] = [];
+
+    const code = await acquireCommand(
+      {
+        service: 'weather-api',
+        calls: 2,
+        duration: 60,
+        secret: consumer.secret(),
+        dryRun: false,
+        waitForIndex: true,
+        indexTimeoutMs: 5_000,
+        json: true,
+      },
+      io,
+      {
+        store,
+        now: () => NOW_MS,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+        createClient: () => ({
+          quote: async () => 2_000,
+          createLease: async () => ({ leaseId: '101', txHash: 'hash-101' }),
+          getLeaseState: async () => ({
+            leaseId: '101',
+            service: 'weather-api',
+            provider: 'GP',
+            consumer: consumer.publicKey(),
+            callsLimit: 2,
+            callsUsed: 0,
+            expiresAt: NOW + 60,
+            active: true,
+            settled: false,
+            pricePaid: 2_000,
+          }),
+          getConsumerLeases: async () => ['99', '101'],
+        }),
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(err).toEqual([]);
+    expect(sleepCalls).toEqual([]);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      lease_id: '101',
+      indexed: true,
+    });
+  });
+
+  it('polls with backoff until delayed visibility succeeds', async () => {
+    const store = memoryStore();
+    const { io, out, err } = captureIo();
+    let poll = 0;
+    let fakeNow = NOW_MS;
+    const sleepCalls: number[] = [];
+
+    const code = await acquireCommand(
+      {
+        service: 'weather-api',
+        calls: 2,
+        duration: 60,
+        secret: consumer.secret(),
+        dryRun: false,
+        waitForIndex: true,
+        indexTimeoutMs: 5_000,
+        json: false,
+      },
+      io,
+      {
+        store,
+        now: () => fakeNow,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+          fakeNow += ms;
+        },
+        createClient: () => ({
+          quote: async () => 2_000,
+          createLease: async () => ({ leaseId: '202', txHash: 'hash-202' }),
+          getConsumerLeases: async () => {
+            poll += 1;
+            return poll >= 3 ? ['202'] : [];
+          },
+        }),
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(err).toEqual([]);
+    expect(poll).toBe(3);
+    expect(sleepCalls).toEqual([250, 500]);
+    expect(out.join('\n')).toContain('indexed    : yes');
+  });
+
+  it('returns the lease id with non-zero exit code and clear message on timeout', async () => {
+    const store = memoryStore();
+    const { io, out, err } = captureIo();
+    let fakeNow = NOW_MS;
+    const sleepCalls: number[] = [];
+
+    const code = await acquireCommand(
+      {
+        service: 'weather-api',
+        calls: 2,
+        duration: 60,
+        secret: consumer.secret(),
+        dryRun: false,
+        waitForIndex: true,
+        indexTimeoutMs: 600,
+        json: true,
+      },
+      io,
+      {
+        store,
+        now: () => fakeNow,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+          fakeNow += ms;
+        },
+        createClient: () => ({
+          quote: async () => 2_000,
+          createLease: async () => ({ leaseId: '303', txHash: 'hash-303' }),
+          getConsumerLeases: async () => [],
+        }),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(sleepCalls).toEqual([250, 350]);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      lease_id: '303',
+      indexed: false,
+    });
+    expect(err.join('\n')).toContain('timed out waiting for lease 303');
   });
 });
 

@@ -35,6 +35,7 @@
  *   KEYLEASE_FORWARD_AUTH    "true" to forward the caller's bearer token
  *   KEYLEASE_FORWARD_HEADERS comma-separated additional request header names to forward
  *   KEYLEASE_FORWARD_TRACE_HEADERS "true" to validate/forward W3C traceparent+tracestate (default: false)
+ *   KEYLEASE_PROBLEM_JSON      "true" to return RFC 9457 application/problem+json bodies for proxy errors (default: false)
  *   KEYLEASE_METRICS_ENABLED "true" to expose Prometheus metrics on /metrics (default: false)
  *   KEYLEASE_SHUTDOWN_TIMEOUT_MS shutdown drain timeout in ms (default: 10000)
  *   PORT / HOST              listen address (default: 8080 / 0.0.0.0)
@@ -88,12 +89,7 @@ export interface ProxyEnv {
   KEYLEASE_CIRCUIT_BREAKER_THRESHOLD?: string | undefined;
   KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS?: string | undefined;
   KEYLEASE_FORWARD_TRACE_HEADERS?: string | undefined;
-  KEYLEASE_KEEP_ALIVE_TIMEOUT_MS?: string | undefined;
-  KEYLEASE_REQUEST_TIMEOUT_MS?: string | undefined;
-  KEYLEASE_CORS_ALLOWED_ORIGINS?: string | undefined;
-  KEYLEASE_CORS_ALLOWED_HEADERS?: string | undefined;
-  KEYLEASE_CORS_ALLOW_CREDENTIALS?: string | undefined;
-  KEYLEASE_CORS_MAX_AGE_SECONDS?: string | undefined;
+  KEYLEASE_PROBLEM_JSON?: string | undefined;
   PORT?: string | undefined;
   HOST?: string | undefined;
 }
@@ -134,10 +130,8 @@ export interface ResolvedConfig {
   circuitBreakerCooldownMs: number;
   /** Forward W3C trace headers upstream, generating one when absent. */
   forwardTraceHeaders: boolean;
-  /** Fastify inbound socket keep-alive window in milliseconds. */
-  keepAliveTimeoutMs: number;
-  /** Browser CORS policy applied to preflight and forwarded responses. */
-  cors: ResolvedCorsOptions;
+  /** Return RFC 9457 problem+json bodies for proxy errors. */
+  problemJson: boolean;
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -413,6 +407,7 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     circuitBreakerThreshold,
     circuitBreakerCooldownMs,
     forwardTraceHeaders: env.KEYLEASE_FORWARD_TRACE_HEADERS === 'true',
+    problemJson: env.KEYLEASE_PROBLEM_JSON === 'true',
   };
 }
 
@@ -450,6 +445,7 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     circuitBreakerThreshold: config.circuitBreakerThreshold,
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,
+    problemJson: config.problemJson,
   };
 }
 
@@ -576,6 +572,7 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     circuitBreakerThreshold: config.circuitBreakerThreshold,
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,
+    problemJson: config.problemJson,
     quotaSink: quotaSink instanceof OnChainQuota ? quotaSink : undefined,
     logger: true,
   });
