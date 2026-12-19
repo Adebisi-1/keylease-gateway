@@ -610,6 +610,74 @@ describe('SorobanClient.listServices', () => {
   });
 });
 
+describe('SorobanClient.setServiceActive', () => {
+  function serviceValue(active: boolean): xdr.ScVal {
+    return xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('service'),
+        val: nativeToScVal('weather-api', { type: 'string' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('provider'),
+        val: nativeToScVal(Address.fromString(provider.publicKey()), { type: 'address' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('price_per_call'),
+        val: nativeToScVal(1_000n, { type: 'i128' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('active'),
+        val: nativeToScVal(active, { type: 'bool' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('lease_count'),
+        val: nativeToScVal(2, { type: 'u32' }),
+      }),
+    ]);
+  }
+
+  function clientWithInvoke(status: rpc.Api.GetTransactionStatus, active: boolean) {
+    const prepared: unknown[] = [];
+    const server = {
+      getAccount: async () => new Account(provider.publicKey(), '1'),
+      prepareTransaction: async (tx: unknown) => {
+        prepared.push(tx);
+        return tx;
+      },
+      sendTransaction: async () => ({ status: 'PENDING', hash: 'abc123' }),
+      getTransaction: async () => ({ status, returnValue: serviceValue(active) }),
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+    });
+    return { client, prepared };
+  }
+
+  it('submits set_service_active and returns the updated service', async () => {
+    const { client, prepared } = clientWithInvoke(rpc.Api.GetTransactionStatus.SUCCESS, false);
+    const result = await client.setServiceActive(provider, 'weather-api', false);
+    expect(result).toEqual({
+      service: 'weather-api',
+      provider: provider.publicKey(),
+      pricePerCall: 1_000,
+      active: false,
+      leaseCount: 2,
+    });
+    expect(prepared).toHaveLength(1);
+    const tx = prepared[0] as { operations: { type: string }[] };
+    expect(tx.operations[0]?.type).toBe('invokeHostFunction');
+  });
+
+  it('maps a failed set_service_active transaction to ContractCallError', async () => {
+    const { client } = clientWithInvoke(rpc.Api.GetTransactionStatus.FAILED, true);
+    await expect(client.setServiceActive(provider, 'weather-api', true)).rejects.toBeInstanceOf(
+      ContractCallError,
+    );
+  });
+});
+
 describe('SorobanClient.fromEnv', () => {
   const VALID_CONTRACT_A = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
   const VALID_CONTRACT_B = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4';

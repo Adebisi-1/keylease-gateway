@@ -41,6 +41,18 @@ import {
   type SessionsDeps,
 } from './commands/sessions.js';
 import {
+  servicesCommand,
+  DEFAULT_SERVICES_LIMIT,
+  MAX_SERVICES_LIMIT,
+  type ServicesArgs,
+  type ServicesDeps,
+} from './commands/services.js';
+import {
+  setServiceActiveCommand,
+  type SetServiceActiveArgs,
+  type SetServiceActiveDeps,
+} from './commands/provider.js';
+import {
   completionsCommand,
   COMPLETION_SHELLS,
   isCompletionShell,
@@ -139,6 +151,10 @@ const OPTION_SPEC = {
   duration: { type: 'string' },
   secret: { type: 'string' },
   lease: { type: 'string', multiple: true },
+  remove: { type: 'string', multiple: true },
+  active: { type: 'string' },
+  start: { type: 'string' },
+  limit: { type: 'string' },
   fee: { type: 'string' },
   timeout: { type: 'string' },
   'index-timeout': { type: 'string' },
@@ -282,15 +298,38 @@ function optionalString(values: ParsedOptions, name: keyof ParsedOptions): strin
   return value;
 }
 
-function requireLeaseIds(values: ParsedOptions): string[] {
-  const raw = values.lease;
-  if (raw === undefined) throw new CliError('--lease is required', 'missing_option');
+function splitIdList(raw: string | string[] | undefined, name: keyof ParsedOptions): string[] {
+  if (raw === undefined) return [];
   const valuesToSplit = Array.isArray(raw) ? raw : [raw];
-  const leaseIds = valuesToSplit.flatMap((value) => value.split(',').map((id) => id.trim()));
-  if (leaseIds.some((id) => id.length === 0)) {
-    throw new CliError('--lease must contain non-empty lease IDs', 'invalid_option');
+  const ids = valuesToSplit.flatMap((value) => value.split(',').map((id) => id.trim()));
+  if (ids.some((id) => id.length === 0)) {
+    throw new CliError(`--${name} must contain non-empty lease IDs`, 'invalid_option');
   }
-  return [...new Set(leaseIds)];
+  return [...new Set(ids)];
+}
+
+function requireLeaseIds(values: ParsedOptions): string[] {
+  if (values.lease === undefined) throw new CliError('--lease is required', 'missing_option');
+  return splitIdList(values.lease, 'lease');
+}
+
+function parseStrictBoolean(raw: string, name: keyof ParsedOptions): boolean {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new CliError(`--${name} must be "true" or "false", got "${raw}"`, 'invalid_option');
+}
+
+function optionalNonNegativeInt(values: ParsedOptions, name: keyof ParsedOptions): number | undefined {
+  const raw = optionalString(values, name);
+  if (raw === undefined) return undefined;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new CliError(`--${name} must be a non-negative integer, got "${raw}"`, 'invalid_option');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new CliError(`--${name} must be a non-negative integer, got "${raw}"`, 'invalid_option');
+  }
+  return parsed;
 }
 
 function requirePositiveInt(values: ParsedOptions, name: keyof ParsedOptions): number {
@@ -641,9 +680,52 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     }
     case 'sessions': {
       ensureNoPositionals(positionals);
+      const remove = splitIdList(values.remove, 'remove');
+      if (values.prune === true && remove.length > 0) {
+        throw new CliError('--prune cannot be combined with --remove', 'invalid_option');
+      }
       return {
         command: 'sessions',
-        args: { prune: values.prune === true, json: values.json === true },
+        args: {
+          prune: values.prune === true,
+          ...(remove.length > 0 ? { remove } : {}),
+          json: values.json === true,
+        },
+      };
+    }
+    case 'services': {
+      const subcommand = positionals[0];
+      if (subcommand !== undefined && subcommand !== 'list') {
+        throw new CliError(`unexpected argument "${subcommand}"`, 'unexpected_argument');
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      const start = optionalNonNegativeInt(values, 'start') ?? 0;
+      const limit = optionalPositiveInt(values, 'limit') ?? DEFAULT_SERVICES_LIMIT;
+      if (limit > MAX_SERVICES_LIMIT) {
+        throw new CliError(
+          `--limit cannot exceed ${MAX_SERVICES_LIMIT}, got ${limit}`,
+          'invalid_option',
+        );
+      }
+      return {
+        command: 'services',
+        args: { ...networkArgs(values), start, limit, json: values.json === true },
+      };
+    }
+    case 'set-service-active': {
+      ensureNoPositionals(positionals);
+      const active = parseStrictBoolean(requireString(values, 'active'), 'active');
+      return {
+        command: 'set-service-active',
+        args: {
+          ...transactionArgs(values),
+          service: requireString(values, 'service'),
+          active,
+          secret: requireString(values, 'secret'),
+          json: values.json === true,
+        },
       };
     }
     case 'doctor': {
@@ -680,7 +762,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         : [...KNOWN_COMMANDS, ...knownOptionNames()];
       const suggestions = closestSuggestions(rawCommand, candidates);
       throw new CliError(
-        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions or completions)` +
+        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions, services, set-service-active or completions)` +
           formatSuggestion(suggestions),
         'unknown_command',
       );
