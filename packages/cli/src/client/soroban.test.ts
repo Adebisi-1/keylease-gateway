@@ -602,3 +602,119 @@ describe('SorobanClient.listServices', () => {
     expect(services).toEqual(['service-a', 'service-b']);
   });
 });
+
+describe('SorobanClient.fromEnv', () => {
+  const VALID_CONTRACT_A = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
+  const VALID_CONTRACT_B = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4';
+
+  function fakeServerFactory() {
+    const urls: string[] = [];
+    const server = {
+      simulateTransaction: async () => ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 1,
+        events: [],
+        result: { retval: nativeToScVal(['weather-api']) },
+      }),
+    } as unknown as SorobanRpc;
+    return {
+      urls,
+      factory: (url: string): SorobanRpc => {
+        urls.push(url);
+        return server;
+      },
+    };
+  }
+
+  it('accepts KEYLEASE_CONTRACT_ID alone without making network calls', async () => {
+    const { urls, factory } = fakeServerFactory();
+    const client = SorobanClient.fromEnv({ KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A }, factory);
+    expect(urls).toEqual(['https://soroban-testnet.stellar.org']);
+    expect(await client.listServices()).toEqual(['weather-api']);
+  });
+
+  it('accepts legacy KEYLEASE_CONTRACT alias alone', async () => {
+    const { urls, factory } = fakeServerFactory();
+    const client = SorobanClient.fromEnv({ KEYLEASE_CONTRACT: VALID_CONTRACT_B }, factory);
+    expect(urls).toEqual(['https://soroban-testnet.stellar.org']);
+    expect(await client.listServices()).toEqual(['weather-api']);
+  });
+
+  it('prefers KEYLEASE_CONTRACT_ID when both contract env vars are set', () => {
+    const { factory } = fakeServerFactory();
+    const client = SorobanClient.fromEnv(
+      {
+        KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+        KEYLEASE_CONTRACT: 'NOT-A-VALID-CONTRACT',
+      },
+      factory,
+    );
+    expect(client).toBeInstanceOf(SorobanClient);
+  });
+
+  it('names KEYLEASE_CONTRACT_ID when KEYLEASE_CONTRACT_ID is malformed', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT_ID: consumer.publicKey(), // G-address instead of C-contract
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_CONTRACT_ID.*not a valid contract address/);
+  });
+
+  it('names KEYLEASE_CONTRACT when KEYLEASE_CONTRACT is malformed', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT: 'not-a-valid-contract-id',
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_CONTRACT.*not a valid contract address/);
+  });
+
+  it('throws naming KEYLEASE_CONTRACT_ID when both contract env vars are missing', () => {
+    const { factory } = fakeServerFactory();
+    expect(() => SorobanClient.fromEnv({}, factory)).toThrow(/KEYLEASE_CONTRACT_ID is not set/);
+  });
+
+  it('throws naming KEYLEASE_RPC_URL when KEYLEASE_RPC_URL is empty or whitespace', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+          KEYLEASE_RPC_URL: '',
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_RPC_URL is not set/);
+
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+          KEYLEASE_RPC_URL: '   ',
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_RPC_URL is not set/);
+  });
+
+  it('throws naming KEYLEASE_NETWORK when network is unknown', () => {
+    const { factory } = fakeServerFactory();
+    expect(() =>
+      SorobanClient.fromEnv(
+        {
+          KEYLEASE_NETWORK: 'futurenet',
+          KEYLEASE_CONTRACT_ID: VALID_CONTRACT_A,
+        },
+        factory,
+      ),
+    ).toThrow(/KEYLEASE_NETWORK/);
+  });
+});
