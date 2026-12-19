@@ -2,7 +2,7 @@ extern crate std;
 
 use crate::{
     calculate_payout, Error, KeyleaseCore, KeyleaseCoreClient, Lease, CONTRACT_VERSION,
-    MAX_LEASE_DURATION, MAX_SERVICE_LEN, MIN_SERVICE_LEN,
+    MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_LEASE_DURATION, MIN_SERVICE_LEN,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -62,6 +62,36 @@ fn register(h: &Harness) {
 
 fn balance(h: &Harness, who: &Address) -> i128 {
     TokenClient::new(&h.env, &h.token).balance(who)
+}
+
+fn next_test_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn assert_service_id_matches_rule(h: &Harness, candidate: &str) {
+    let bytes = candidate.as_bytes();
+    let expected = (MIN_SERVICE_LEN as usize..=MAX_SERVICE_LEN as usize).contains(&bytes.len())
+        && bytes.iter().all(|&byte| {
+            matches!(
+                byte,
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.'
+            )
+        });
+    let service = String::from_str(&h.env, candidate);
+
+    assert_eq!(
+        validate_service_id(&service).is_ok(),
+        expected,
+        "unexpected validation result for bytes {bytes:?}"
+    );
+
+    if expected {
+        h.client.register_service(&h.provider, &service, &100);
+        assert_eq!(h.client.get_service(&service).service, service);
+    }
 }
 
 #[test]
@@ -172,8 +202,15 @@ fn register_service_validates_service_id_length_and_charset() {
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidService);
 
-    // Whitespace
-    for invalid in &["hello world", " leading", "trailing ", " \t "] {
+    // Whitespace: spaces-only, leading, trailing, and internal whitespace are
+    // all rejected instead of being trimmed.
+    for invalid in &[
+        "   ",
+        " hello",
+        "trailing ",
+        "hello world",
+        " \t ",
+    ] {
         let s = String::from_str(&h.env, invalid);
         let err = h
             .client
@@ -181,6 +218,14 @@ fn register_service_validates_service_id_length_and_charset() {
             .unwrap_err();
         assert_eq!(err.unwrap(), Error::InvalidService);
     }
+
+    // Valid id with an internal dash is stored exactly as given.
+    let dashed = String::from_str(&h.env, "weather-api");
+    let stored = h
+        .client
+        .register_service(&h.provider, &dashed, &100);
+    assert_eq!(stored.service, dashed);
+    assert_eq!(h.client.get_service(&dashed).service, dashed);
 
     // Control characters
     for invalid in &["api\nservice", "api\x00null", "api\r\n", "api\tname"] {
@@ -230,6 +275,45 @@ fn register_service_validates_service_id_length_and_charset() {
 }
 
 #[test]
+fn service_id_validation_matches_rule_for_deterministic_inputs() {
+    let h = setup();
+    let mut state = 0x6a09_e667_f3bc_c909;
+
+    for _ in 0..64 {
+        let len = (next_test_random(&mut state) % (MAX_SERVICE_LEN as u64 + 17)) as usize;
+        let bytes: std::vec::Vec<u8> = (0..len)
+            .map(|_| (next_test_random(&mut state) as u8) & 0x7f)
+            .collect();
+        let candidate = core::str::from_utf8(&bytes).unwrap();
+        assert_service_id_matches_rule(&h, candidate);
+    }
+
+    let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+    for _ in 0..16 {
+        let len = 1 + (next_test_random(&mut state) % MAX_SERVICE_LEN as u64) as usize;
+        let candidate: std::string::String = (0..len)
+            .map(|_| allowed[(next_test_random(&mut state) as usize) % allowed.len()] as char)
+            .collect();
+        assert_service_id_matches_rule(&h, &candidate);
+    }
+
+    for len in [
+        0,
+        MIN_SERVICE_LEN as usize,
+        MAX_SERVICE_LEN as usize - 1,
+        MAX_SERVICE_LEN as usize,
+        MAX_SERVICE_LEN as usize + 1,
+    ] {
+        let candidate = "a".repeat(len);
+        assert_service_id_matches_rule(&h, &candidate);
+    }
+
+    for candidate in ["é", "雪", "🙂", "api\nservice", "api\0service", "\u{7f}"] {
+        assert_service_id_matches_rule(&h, candidate);
+    }
+}
+
+#[test]
 fn quote_prices_a_batch_of_calls() {
     let h = setup();
     register(&h);
@@ -243,21 +327,39 @@ fn quote_prices_a_batch_of_calls() {
 }
 
 #[test]
-fn quote_rejects_overflowing_totals() {
+fn register_service_caps_the_price_per_call() {
+    let h = setup();
+    let id = service_id(&h.env);
+
+    // Exactly the cap is accepted.
+    let svc = h
+        .client
+        .register_service(&h.provider, &id, &MAX_PRICE_PER_CALL);
+    assert_eq!(svc.price_per_call, MAX_PRICE_PER_CALL);
+
+    // One above the cap, and far above it, are rejected and leave the stored
+    // price untouched.
+    for price in [MAX_PRICE_PER_CALL + 1, i128::MAX] {
+        let err = h
+            .client
+            .try_register_service(&h.provider, &id, &price)
+            .unwrap_err();
+        assert_eq!(err.unwrap(), Error::InvalidPrice);
+    }
+    assert_eq!(h.client.get_service(&id).price_per_call, MAX_PRICE_PER_CALL);
+}
+
+#[test]
+fn quote_at_the_price_cap_fits_in_i128() {
+    // The cap keeps every quote inside i128, so the checked_mul in `quote`
+    // can no longer overflow through a registered price.
     let h = setup();
     h.client
-        .register_service(&h.provider, &service_id(&h.env), &i128::MAX);
-
-    // A single call still fits in i128.
-    assert_eq!(h.client.quote(&service_id(&h.env), &1), i128::MAX);
-    // i128::MAX * 2 overflows: checked_mul must surface InvalidAmount, not trap.
-    let err = h.client.try_quote(&service_id(&h.env), &2).unwrap_err();
-    assert_eq!(err.unwrap(), Error::InvalidAmount);
-    let err = h
-        .client
-        .try_quote(&service_id(&h.env), &u32::MAX)
-        .unwrap_err();
-    assert_eq!(err.unwrap(), Error::InvalidAmount);
+        .register_service(&h.provider, &service_id(&h.env), &MAX_PRICE_PER_CALL);
+    assert_eq!(
+        h.client.quote(&service_id(&h.env), &u32::MAX),
+        MAX_PRICE_PER_CALL * u32::MAX as i128
+    );
 }
 
 #[test]
@@ -347,6 +449,44 @@ fn create_lease_validates_its_arguments() {
         .try_create_lease(&h.consumer, &service_id(&h.env), &10, &60)
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::ServiceInactive);
+}
+
+#[test]
+fn create_lease_enforces_the_minimum_duration() {
+    let h = setup();
+    register(&h);
+    let consumer_before = balance(&h, &h.consumer);
+
+    // One second short of the minimum fails before any token moves.
+    let err = h
+        .client
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MIN_LEASE_DURATION - 1),
+        )
+        .unwrap_err();
+    assert_eq!(err.unwrap(), Error::InvalidDuration);
+    assert_eq!(balance(&h, &h.consumer), consumer_before);
+    assert_eq!(h.client.get_config().lease_count, 0);
+
+    // Exactly the minimum and a long lease both succeed.
+    let timestamp = h.env.ledger().timestamp();
+    let short = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &MIN_LEASE_DURATION);
+    assert_eq!(
+        h.client.get_lease(&short).expires_at,
+        timestamp + MIN_LEASE_DURATION
+    );
+    let long = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &(30 * 86_400));
+    assert_eq!(
+        h.client.get_lease(&long).expires_at,
+        timestamp + 30 * 86_400
+    );
 }
 
 #[test]
@@ -630,6 +770,8 @@ fn revoke_refunds_unused_calls_immediately() {
     let before = balance(&h, &h.consumer);
     let lease = h.client.revoke(&id);
     assert_eq!(balance(&h, &h.consumer), before + 9_000);
+    // revoke pays the provider for the used call through calculate_payout.
+    assert_eq!(balance(&h, &h.provider), 1_000);
     assert_eq!(balance(&h, &h.client.address), 0);
     assert_eq!(h.client.remaining_calls(&id), 0);
     assert!(lease.settled);
@@ -691,6 +833,30 @@ fn gateway_can_be_rotated_by_the_admin() {
     h.client.set_gateway(&next);
     assert_eq!(h.client.get_config().gateway, next);
     assert_eq!(h.client.remaining_calls(&1), 0);
+}
+
+#[test]
+fn set_gateway_rejects_the_admin_address() {
+    use soroban_sdk::testutils::Events as _;
+
+    let h = setup();
+    let err = h.client.try_set_gateway(&h.admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
+    // The failed call published no `gateway` event and changed nothing.
+    assert!(h.env.events().all().events().is_empty());
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+}
+
+#[test]
+fn init_rejects_the_same_admin_and_gateway() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let contract_id = env.register(KeyleaseCore, ());
+    let client = KeyleaseCoreClient::new(&env, &contract_id);
+    let err = client.try_init(&admin, &token, &admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
 }
 
 /// Negative authorisation coverage.
@@ -1640,10 +1806,22 @@ mod upgrade {
     }
 
     #[test]
-    fn upgrade_emits_contract_updated_with_the_new_hash() {
+    fn upgrade_emits_contract_updated_with_the_new_hash_and_previous_version() {
+        use soroban_sdk::{Map, Val};
+
         let h = setup();
         let new_hash = h.env.upload(KeyleaseCore);
         h.client.upgrade(&new_hash);
+
+        let mut data: Map<Symbol, Val> = Map::new(&h.env);
+        data.set(
+            Symbol::new(&h.env, "new_wasm_hash"),
+            new_hash.clone().into_val(&h.env),
+        );
+        data.set(
+            Symbol::new(&h.env, "previous_version"),
+            String::from_str(&h.env, CONTRACT_VERSION).into_val(&h.env),
+        );
         assert_eq!(
             h.env.events().all(),
             SVec::from_array(
@@ -1657,7 +1835,7 @@ mod upgrade {
                             h.admin.clone().into_val(&h.env),
                         ],
                     ),
-                    new_hash.into_val(&h.env),
+                    data.into_val(&h.env),
                 )],
             ),
         );
