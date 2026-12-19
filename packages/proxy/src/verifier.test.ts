@@ -173,7 +173,10 @@ describe('LeaseVerifier token verification', () => {
   });
 
   it('rejects a token whose issuedAt is in the future beyond skew and does not cache or call RPC', async () => {
-    const { verifier, provider } = makeVerifier({ nowMs: START * 1_000 });
+    const provider = { getLeaseState: vi.fn(async () => leaseState()) };
+    const cache = new TtlCache<LeaseState>({ clock: () => START * 1_000 });
+    const denialCache = new TtlCache<true>({ clock: () => START * 1_000 });
+    const verifier = new LeaseVerifier({ provider, cache, denialCache, clock: () => START * 1_000 });
     const futureIat = START + 120; // beyond default 60s skew
     const token = tokenFor('lease-1', consumer, futureIat, futureIat + 3_600);
     const result = await verifier.verifyAuthorization(`Bearer ${token}`);
@@ -188,7 +191,8 @@ describe('LeaseVerifier token verification', () => {
       expect(result.message).toContain('not valid yet');
     }
     expect(provider.getLeaseState).not.toHaveBeenCalled();
-    expect(verifier.stats().denials.hits + verifier.stats().denials.misses).toBe(0);
+    expect(cache.size).toBe(0);
+    expect(denialCache.size).toBe(0);
   });
 
   it('allows a token with small future iat skew', async () => {

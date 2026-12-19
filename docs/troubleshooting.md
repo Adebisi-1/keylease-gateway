@@ -71,7 +71,7 @@ codes drive the proxy's `401 invalid_token` / `401 token_expired` decisions.
 | `consumer_mismatch` | `token consumer does not match the lease consumer` | Token is scoped to a different account than `--lease` | Use the session from the same consumer, or omit the mismatched `--lease` |
 | `lease_mismatch` | `token is not scoped to the requested lease` | `--lease` differs from payload's `lease_id` | Run `keylease env --service weather-api --lease <id>` for that lease |
 | `token_expired` | `session token has expired` | `now >= exp` | Acquire a new lease/session; an expired token cannot be renewed |
-| `token_not_yet_valid` | `session token is not valid yet` | `iat` is more than 60 seconds ahead of the verifier's clock | Check the machine clock; the proxy maps this to `401 token_expired` |
+| `token_not_yet_valid` | `session token issued-at is in the future beyond allowed clock skew` | `iat` is more than 60 seconds ahead of the verifier's clock | Check the machine clock; the proxy maps this to `401 token_expired` |
 
 The `invalid_consumer` **token code** above is different from contract error
 **15** (`InvalidConsumer`): the former rejects a bad key/seed in a token, the
