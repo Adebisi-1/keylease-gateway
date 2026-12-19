@@ -87,6 +87,12 @@ pub enum Error {
     Unauthorized = 14,
     /// `create_lease` was called with the contract itself as consumer.
     InvalidConsumer = 15,
+    /// `init` rejects identical admin and gateway addresses.
+    SameAdminAndGateway = 16,
+    /// `create_lease` was blocked by the admin's emergency pause.
+    Paused = 17,
+    /// `register_service` was called with an invalid service id.
+    InvalidService = 18,
     /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
     BatchTooLarge = 16,
     /// Service id is empty, longer than `MAX_SERVICE_LEN` or has a byte
@@ -153,6 +159,8 @@ pub enum DataKey {
     /// Admin nominated by the current admin, awaiting `accept_admin`.
     PendingAdmin,
     Service(soroban_sdk::String),
+    /// List of registered service IDs in insertion order (append-only).
+    ServiceList,
     Lease(u64),
     /// Number of leases ever created by a consumer (`u32`). Together with
     /// `ConsumerLease` this forms the consumer's append-only lease index.
@@ -269,7 +277,11 @@ fn store_config(env: &Env, config: &Config) {
 }
 
 /// Validates that a service identifier is non-empty, at most `MAX_SERVICE_LEN` bytes,
-/// and contains only ASCII alphanumeric characters, hyphens, underscores, or dots.
+/// contains only ASCII alphanumeric characters, hyphens, underscores, or dots,
+/// and has no whitespace (including no leading or trailing whitespace).
+///
+/// Identifiers are never trimmed or normalised on chain: a rejected id is
+/// never stored, and an accepted id is stored exactly as given.
 pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let len = service.len();
     if !(MIN_SERVICE_LEN..=MAX_SERVICE_LEN).contains(&len) {
@@ -278,6 +290,14 @@ pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let mut buf = [0u8; MAX_SERVICE_LEN as usize];
     let slice = &mut buf[..len as usize];
     service.copy_into_slice(slice);
+    // Whitespace rule: reject whitespace-only ids and any leading/trailing
+    // whitespace instead of trimming.
+    if slice.iter().all(|b| b.is_ascii_whitespace())
+        || slice[0].is_ascii_whitespace()
+        || slice[slice.len() - 1].is_ascii_whitespace()
+    {
+        return Err(Error::InvalidService);
+    }
     for &b in slice.iter() {
         let is_allowed = matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.');
         if !is_allowed {
