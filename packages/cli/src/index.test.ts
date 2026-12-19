@@ -489,6 +489,22 @@ describe('parseArgv', () => {
       args: { service: 'weather-api', file: '.env', json: false },
     });
 
+    expect(parseArgv(['env', '--unset', '--file', 'app.env'])).toEqual({
+      command: 'env',
+      args: { service: '', file: 'app.env', json: false, unset: true },
+    });
+    expect(parseArgv(['env', '--unset'], { defaultService: 'weather-api' })).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false, unset: true },
+    });
+
+    expect(parseArgv(['status', '--all', '--json'])).toEqual({
+      command: 'status',
+      args: { lease: undefined, token: undefined, checkChain: false, json: true, all: true, network: undefined, rpc: undefined, contract: undefined },
+    });
+    expectCliError(() => parseArgv(['status', '--all', '--lease', '1']), 'invalid_option');
+    expectCliError(() => parseArgv(['status', '--all', '--token', 'kls1.a.b']), 'invalid_option');
+
     expectCliError(() => parseArgv(['status']), 'missing_option');
     expect(parseArgv(['status', '--lease', 'lease-1']).command).toBe('status');
     expect(parseArgv(['status', '--token', 'kls1.a.b']).command).toBe('status');
@@ -1017,5 +1033,78 @@ describe('run', () => {
       refunded: 5000,
       txHash: '0x123',
     });
+  });
+});
+
+describe('--verbose', () => {
+  const LEASE_STATE = {
+    leaseId: '7',
+    service: 'weather-api',
+    provider: Keypair.random().publicKey(),
+    consumer: Keypair.fromSecret(SECRET).publicKey(),
+    callsLimit: 10,
+    callsUsed: 2,
+    expiresAt: NOW + 600,
+    active: true,
+    settled: false,
+    pricePaid: 10_000,
+  };
+  const statusDeps = {
+    environment: {},
+    config: {},
+    status: { createClient: () => ({ getLeaseState: async () => LEASE_STATE }) },
+  };
+
+  it('writes debug lines to stderr only when the flag is set', async () => {
+    const quiet = captureIo();
+    expect(await run(['status', '--lease', '7', '--json'], quiet.io, statusDeps)).toBe(0);
+    expect(quiet.err).toEqual([]);
+
+    const loud = captureIo();
+    expect(await run(['status', '--lease', '7', '--json', '--verbose'], loud.io, statusDeps)).toBe(0);
+    expect(loud.err.length).toBeGreaterThan(0);
+    expect(loud.err.every((line) => line.startsWith('debug: '))).toBe(true);
+    expect(loud.err).toContain('debug: command=status');
+    expect(loud.err.some((line) => /^debug: config: network=testnet /.test(line))).toBe(true);
+    expect(loud.err.some((line) => /^debug: status finished in \d+ms$/.test(line))).toBe(true);
+
+    // stdout is identical with and without --verbose, and stays parseable JSON.
+    expect(loud.out).toEqual(quiet.out);
+    expect(() => JSON.parse(loud.out.join('\n'))).not.toThrow();
+  });
+
+  it('is accepted before the command name', async () => {
+    const { io, err } = captureIo();
+    expect(await run(['--verbose', 'status', '--lease', '7', '--json'], io, statusDeps)).toBe(0);
+    expect(err).toContain('debug: command=status');
+  });
+
+  it('hands the logger to commands and never logs the secret', async () => {
+    const { io, err } = captureIo();
+    const lines: string[] = [];
+    let received: unknown;
+    const code = await run(
+      ['settle', '--lease', '7', '--secret', SECRET, '--json', '--verbose', '--rpc', 'https://rpc.example.com/v1/api-key'],
+      io,
+      {
+        environment: {},
+        config: {},
+        logger: { debug: (message: string) => lines.push(message) },
+        settle: {
+          createClient: (args) => {
+            received = args;
+            return { settle: async () => ({ ...LEASE_STATE, active: false, settled: true }) };
+          },
+        },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(received).toBeDefined();
+    expect(lines).toContain('command=settle');
+    expect(lines.some((line) => line.includes('rpc=https://rpc.example.com '))).toBe(true);
+    const logged = [...lines, ...err].join('\n');
+    expect(logged).not.toContain(SECRET);
+    expect(logged).not.toContain('api-key');
   });
 });

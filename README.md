@@ -237,6 +237,11 @@ The container listens on port `8080` and exposes `GET /healthz` for
 readiness checks. Set `KEYLEASE_GATEWAY_SECRET` only on instances that should
 commit batched `use_call` quota updates on chain.
 
+The proxy serves plain HTTP. To expose it publicly, terminate TLS in nginx and
+set `KEYLEASE_TRUST_PROXY` to nginx's address only. The runbook has a complete
+server block, the headers to set and clear, and how to verify that
+`X-Forwarded-For` cannot be spoofed: [Running behind nginx](docs/runbook.md#6-running-behind-nginx).
+
 # 5. call through it
 curl -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" http://localhost:8080/v1/weather
 #   < x-keylease-lease-id: 2
@@ -340,9 +345,11 @@ remains parseable; success JSON is written to stdout.
 | `keylease env --service <id> [--file .env] [--lease <id>]` | Writes the temporary keys of an acquired lease into a local `.env`. Selects newest unexpired lease by default, or explicit lease via `--lease <id>` |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session |
 | `keylease env --service <id> [--file .env]` | Writes the temporary keys of an acquired lease into a local `.env` |
+| `keylease env --unset [--file .env]` | Removes the KeyLease session keys (`KEYLEASE_SESSION_TOKEN`, `KEYLEASE_LEASE_ID`, `KEYLEASE_SERVICE`, …) from the `.env`, keeping every other line |
 | `keylease status --lease <id>` | Reads live lease state by simulating `get_lease` |
 | `keylease status --token <token>` | Verifies a session token offline |
 | `keylease status --token <token> --check-chain [--json]` | Also checks the referenced lease's on-chain active state, consumer, and remaining quota |
+| `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
 | `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |
@@ -371,6 +378,13 @@ real failure, or 0 if all leases succeeded or were already settled.
 Common flags: `--network testnet|mainnet|local`, `--rpc <url>`,
 `--contract <id>`, `--json` (machine-readable output), `--dry-run`
 (`acquire` only).
+
+`--verbose` (global, accepted before or after the command) prints `debug:`
+lines to **stderr**: the resolved network, RPC URL origin and contract, each
+RPC method with its duration, and every transaction-polling attempt. stdout is
+unchanged, so `--json` output stays parseable. Secret seeds are never logged,
+session tokens are redacted, and RPC URLs are reduced to their origin so API
+keys in the path or query string are not printed.
 
 #### Error responses with `--json`
 
@@ -585,6 +599,14 @@ KEYLEASE_LEASE_ID=...
 
 This ensures that stale or duplicate exported tokens cannot accidentally shadow
 the active lease credentials in shells that process both lines.
+
+To clean up after a lease expires, run `keylease env --unset [--file .env]`. It
+removes every key `keylease env` writes (`KEYLEASE_SERVICE`, `KEYLEASE_LEASE_ID`,
+`KEYLEASE_CONSUMER`, `KEYLEASE_SESSION_TOKEN`, `KEYLEASE_CALLS_LIMIT`,
+`KEYLEASE_ISSUED_AT`, `KEYLEASE_EXPIRES_AT`), with or without an `export`
+prefix, and leaves comments, blank lines and other variables (including
+configuration such as `KEYLEASE_NETWORK`) untouched. A missing file is not an
+error and is not created.
 
 #### Session store format
 
@@ -952,7 +974,7 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_CORS_ALLOWED_HEADERS` | no | `authorization,content-type,x-request-id` | Comma-separated request header names echoed by preflight responses. Use `*` to echo the requested headers on non-credentialed requests |
 | `KEYLEASE_CORS_ALLOW_CREDENTIALS` | no | `false` | `true` to send `Access-Control-Allow-Credentials: true`; requires explicit `KEYLEASE_CORS_ALLOWED_ORIGINS` |
 | `KEYLEASE_CORS_MAX_AGE_SECONDS` | no | `600` | `Access-Control-Max-Age` for preflight responses; accepted range `0`–`86400` |
-| `KEYLEASE_TRUST_PROXY` | no | `false` | Trusted edge proxies for `x-forwarded-*`: `true`, a hop count, or a comma-separated IP/CIDR list. When off, inbound `x-forwarded-*` headers are dropped and rebuilt from the socket |
+| `KEYLEASE_TRUST_PROXY` | no | `false` | Trusted edge proxies for `x-forwarded-*`: `true`, a hop count, or a comma-separated IP/CIDR list. When off, inbound `x-forwarded-*` headers are dropped and rebuilt from the socket. Behind nginx, use nginx's address (e.g. `127.0.0.1`); see [Running behind nginx](docs/runbook.md#6-running-behind-nginx) |
 | `KEYLEASE_MAX_INFLIGHT` | no | `1024` | Maximum concurrent proxied requests. Excess requests get `503` with `Retry-After: 1` before any quota is charged; `0` disables the cap |
 | `KEYLEASE_SERVICE_ID` | no | – | Optional upstream service identifier. When set, verifies that the lease was issued for this service (mismatches get `403 lease_service_mismatch`). Omitting this variable restores permissive behavior |
 | `KEYLEASE_RATE_LIMIT_PER_MINUTE` | no | `0` | Optional per-lease token-bucket rate limit in requests per minute (`0` disables). Denied requests get `429 rate_limited` with `Retry-After` without consuming quota |

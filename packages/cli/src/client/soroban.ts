@@ -12,6 +12,7 @@ import {
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
+import { elapsedMs, noopLogger, redactUrl, type Logger } from '../logger.js';
 
 /**
  * Client for the `keylease-core` Soroban contract that lives in
@@ -206,6 +207,8 @@ export interface SorobanClientOptions {
   txPollAttempts?: number;
   txPollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Receives `--verbose` diagnostics (RPC methods, attempts, durations). Default: silent. */
+  logger?: Logger;
 }
 
 export interface ClientEnv {
@@ -526,6 +529,7 @@ export class SorobanClient {
   private readonly txPollAttempts: number;
   private readonly txPollIntervalMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly logger: Logger;
 
   constructor(options: SorobanClientOptions) {
     if (options.fee !== undefined && (!Number.isSafeInteger(options.fee) || options.fee <= 0)) {
@@ -545,6 +549,7 @@ export class SorobanClient {
     this.txPollAttempts = options.txPollAttempts ?? DEFAULT_TX_POLL_ATTEMPTS;
     this.txPollIntervalMs = options.txPollIntervalMs ?? DEFAULT_TX_POLL_INTERVAL_MS;
     this.sleep = options.sleep ?? defaultSleep;
+    this.logger = options.logger ?? noopLogger;
   }
 
   /**
@@ -555,7 +560,7 @@ export class SorobanClient {
   static fromEnv(
     env: ClientEnv = process.env,
     serverFactory: (url: string) => SorobanRpc = createRpcServer,
-    transactionOptions: Pick<SorobanClientOptions, 'fee' | 'timeout'> = {},
+    transactionOptions: Pick<SorobanClientOptions, 'fee' | 'timeout' | 'logger'> = {},
   ): SorobanClient {
     const networkName = env.KEYLEASE_NETWORK ?? 'testnet';
     const network = NETWORKS[networkName];
@@ -580,12 +585,28 @@ export class SorobanClient {
       throw new SorobanError(`${contractVar} "${contractId}" is not a valid contract address`);
     }
 
+    transactionOptions.logger?.debug(
+      `soroban: network=${networkName} rpc=${redactUrl(rpcUrl)} contract=${contractId}`,
+    );
     return new SorobanClient({
       server: serverFactory(rpcUrl),
       contractId,
       networkPassphrase: network.networkPassphrase,
       ...transactionOptions,
     });
+  }
+
+  /** Runs one RPC request, logging its method name, outcome and duration. */
+  private async timed<T>(label: string, request: () => Promise<T>): Promise<T> {
+    const start = performance.now();
+    try {
+      const result = await request();
+      this.logger.debug(`rpc ${label} ok in ${elapsedMs(start)}ms`);
+      return result;
+    } catch (error) {
+      this.logger.debug(`rpc ${label} failed in ${elapsedMs(start)}ms`);
+      throw error;
+    }
   }
 
   /**
@@ -756,7 +777,7 @@ export class SorobanClient {
   private async simulate(method: string, args: xdr.ScVal[]): Promise<xdr.ScVal> {
     const transaction = this.build(method, args, SIMULATION_SOURCE, '0');
     const simulation = await withRetry(
-      () => this.server.simulateTransaction(transaction),
+      () => this.timed(`simulateTransaction(${method})`, () => this.server.simulateTransaction(transaction)),
       this.sleep,
     );
     if (rpc.Api.isSimulationError(simulation)) {
@@ -776,16 +797,22 @@ export class SorobanClient {
     method: string;
     args: xdr.ScVal[];
   }): Promise<{ txHash: string; returnValue: xdr.ScVal | undefined }> {
-    const account = await this.server.getAccount(params.signer.publicKey());
-    const transaction = this.build(params.method, params.args, account.accountId(), account.sequenceNumber());
+    const method = params.method;
+    const account = await this.timed(`getAccount(${method})`, () =>
+      this.server.getAccount(params.signer.publicKey()),
+    );
+    const transaction = this.build(method, params.args, account.accountId(), account.sequenceNumber());
 
-    const prepared = await this.server.prepareTransaction(transaction);
+    const prepared = await this.timed(`prepareTransaction(${method})`, () =>
+      this.server.prepareTransaction(transaction),
+    );
     prepared.sign(params.signer);
 
     const sent = await withRetry(
-      () => this.server.sendTransaction(prepared),
+      () => this.timed(`sendTransaction(${method})`, () => this.server.sendTransaction(prepared)),
       this.sleep,
     );
+    this.logger.debug(`rpc sendTransaction(${method}) status=${sent.status} hash=${sent.hash}`);
     if (sent.status === 'ERROR') {
       const detail = transactionResultName(sent.errorResult?.result);
       throw new SorobanError(`${params.method} was rejected by the RPC (${sent.hash}): ${detail}`);
@@ -822,8 +849,12 @@ export class SorobanClient {
   private async awaitTransaction(hash: string): Promise<rpc.Api.GetTransactionResponse> {
     let lastStatus: string = 'NOT_FOUND';
     for (let attempt = 0; attempt < this.txPollAttempts; attempt += 1) {
+      const start = performance.now();
       const result = await this.server.getTransaction(hash);
       lastStatus = result.status;
+      this.logger.debug(
+        `rpc getTransaction attempt ${attempt + 1}/${this.txPollAttempts} status=${result.status} in ${elapsedMs(start)}ms`,
+      );
       if (
         result.status === rpc.Api.GetTransactionStatus.SUCCESS ||
         result.status === rpc.Api.GetTransactionStatus.FAILED

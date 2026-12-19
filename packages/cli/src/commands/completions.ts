@@ -18,12 +18,15 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--lease': 'on-chain lease id',
   '--token': 'session bearer token',
   '--check-chain': 'also check the lease over Soroban RPC',
+  '--all': 'summarise every stored unexpired lease',
   '--file': 'target env file',
   '--network': 'network name',
   '--rpc': 'Soroban RPC endpoint',
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
+  '--unset': 'remove KeyLease session keys from the env file',
   '--json': 'machine-readable JSON output',
+  '--verbose': 'print debug diagnostics to stderr',
   '--help': 'show help',
   '--version': 'show the CLI version',
 };
@@ -48,7 +51,7 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json'] as const;
+const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--verbose'] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
@@ -64,12 +67,12 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'env',
     summary: 'Write session keys into a local .env file',
-    flags: ['--service', '--file', '--json', '--help'],
+    flags: ['--service', '--file', '--unset', '--json', '--help'],
   },
   {
     name: 'status',
     summary: 'Inspect a lease or verify a session token',
-    flags: ['--lease', '--token', '--check-chain', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--token', '--check-chain', '--all', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'settle',
