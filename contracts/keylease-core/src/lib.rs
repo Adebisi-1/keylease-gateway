@@ -377,8 +377,9 @@ fn append_provider_service(
 
 #[contractimpl]
 impl KeyleaseCore {
-    /// One-time setup. `token` is the SEP-41 asset used for escrow and
-    /// `gateway` the account allowed to commit served calls on chain.
+    /// Initialize the token and distinct admin/gateway roles once.
+    // One-time setup. `token` is the SEP-41 asset used for escrow and
+    // `gateway` the account allowed to commit served calls on chain.
     pub fn init(env: Env, admin: Address, token: Address, gateway: Address) -> Result<(), Error> {
         if env.storage().instance().has(&config_key()) {
             return Err(Error::AlreadyInitialized);
@@ -421,64 +422,15 @@ impl KeyleaseCore {
         Ok(())
     }
 
-    /// Admin-only: nominate the next gateway. The rotation only takes effect
-    /// once the nominee calls `accept_gateway`, so a typo in the new address
-    /// cannot silently stop on-chain quota commits.
-    ///
-    /// The nominee may not be the current admin (`SameAdminAndGateway`), the
-    /// same separation of roles `init` and `set_gateway` enforce. A second
-    /// proposal overwrites the pending address until it is accepted.
-    pub fn propose_gateway(env: Env, new_gateway: Address) -> Result<(), Error> {
-        let config = load_config(&env)?;
-        config.admin.require_auth();
-        if new_gateway == config.admin {
-            return Err(Error::SameAdminAndGateway);
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::PendingGateway, &new_gateway);
-        bump_instance_ttl(&env);
-        env.events().publish(
-            (Symbol::new(&env, "gateway_proposed"), config.admin, new_gateway),
-            (1u32, env.ledger().timestamp()),
-        );
-        Ok(())
-    }
-
-    /// Completes a gateway rotation started by `propose_gateway`. Requires the
-    /// nominee's auth and clears the pending entry, so accepting twice fails
-    /// with `Unauthorized` (there is no proposal left to accept). The nominee
-    /// is rejected with `SameAdminAndGateway` if it became the admin after the
-    /// proposal was made.
-    pub fn accept_gateway(env: Env) -> Result<(), Error> {
-        let mut config = load_config(&env)?;
-        let pending: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingGateway)
-            .ok_or(Error::Unauthorized)?;
-        pending.require_auth();
-        if pending == config.admin {
-            return Err(Error::SameAdminAndGateway);
-        }
-        config.gateway = pending.clone();
-        env.storage().instance().remove(&DataKey::PendingGateway);
-        store_config(&env, &config);
-        env.events().publish(
-            (Symbol::new(&env, "gateway_changed"), pending),
-            (1u32, env.ledger().timestamp()),
-        );
-        Ok(())
-    }
-
-    /// Admin-only: pause or resume new leases.
-    ///
-    /// The pause is deliberately narrow: `create_lease` is rejected with
-    /// `Error::Paused` before any tokens move, while `use_call`, `revoke`,
-    /// `settle` and every view keep working so prepaid leases can still be
-    /// redeemed and paid out. Escrow balances are never modified here.
-    ///
-    /// Emits `paused` or `unpaused`, topic `(event, admin)`, payload `paused`.
+    /// Admin-only: pause new leases while existing escrow remains redeemable.
+    // Admin-only: pause or resume new leases.
+    //
+    // The pause is deliberately narrow: `create_lease` is rejected with
+    // `Error::Paused` before any tokens move, while `use_call`, `revoke`,
+    // `settle` and every view keep working so prepaid leases can still be
+    // redeemed and paid out. Escrow balances are never modified here.
+    //
+    // Emits `paused` or `unpaused`, topic `(event, admin)`, payload `paused`.
     pub fn set_paused(env: Env, paused: bool) -> Result<bool, Error> {
         let mut config = load_config(&env)?;
         config.admin.require_auth();
@@ -490,9 +442,10 @@ impl KeyleaseCore {
         Ok(paused)
     }
 
-    /// Admin-only: nominate the next admin. The handover only takes effect
-    /// once the nominee calls `accept_admin`, so a typo in the new address
-    /// cannot permanently lock out admin rotation.
+    /// Admin-only: nominate a successor who must accept the handover.
+    // Admin-only: nominate the next admin. The handover only takes effect
+    // once the nominee calls `accept_admin`, so a typo in the new address
+    // cannot permanently lock out admin rotation.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
         let config = load_config(&env)?;
         config.admin.require_auth();
@@ -507,9 +460,10 @@ impl KeyleaseCore {
         Ok(())
     }
 
-    /// Completes a handover started by `propose_admin`. Requires the nominee's
-    /// auth and clears the pending entry, so accepting twice fails with
-    /// `Unauthorized` (there is no proposal left to accept).
+    /// Pending admin only: accept and clear the proposed handover.
+    // Completes a handover started by `propose_admin`. Requires the nominee's
+    // auth and clears the pending entry, so accepting twice fails with
+    // `Unauthorized` (there is no proposal left to accept).
     pub fn accept_admin(env: Env) -> Result<(), Error> {
         let mut config = load_config(&env)?;
         let pending: Address = env
@@ -618,7 +572,32 @@ impl KeyleaseCore {
         Ok(stored)
     }
 
-    /// Provider-only: pause or resume a service.
+    /// Read a bounded page of registered services.
+    // Returns a paginated list of registered service IDs.
+    //
+    // Service IDs are append-only and returned in registration order.
+    // The page size is clamped to `MAX_SERVICE_PAGE_SIZE = 50`.
+    pub fn list_services(
+        env: Env,
+        start: u32,
+        limit: u32,
+    ) -> soroban_sdk::Vec<soroban_sdk::String> {
+        let list = load_service_list(&env);
+        let limit = limit.min(MAX_SERVICE_PAGE_SIZE);
+        let total = list.len();
+        let mut result = soroban_sdk::Vec::new(&env);
+        if start >= total || limit == 0 {
+            return result;
+        }
+        let end = (start + limit).min(total);
+        for i in start..end {
+            result.push_back(list.get(i).unwrap());
+        }
+        result
+    }
+
+    /// Stored provider only: enable or disable new leases for a service.
+    // Provider-only: pause or resume a service.
     pub fn set_service_active(
         env: Env,
         provider: Address,
@@ -639,7 +618,8 @@ impl KeyleaseCore {
         Ok(stored)
     }
 
-    /// Price of `calls` calls on `service`, in token smallest units.
+    /// Quote calls times the current service price with checked arithmetic.
+    // Price of `calls` calls on `service`, in token smallest units.
     pub fn quote(env: Env, service: soroban_sdk::String, calls: u32) -> Result<i128, Error> {
         if calls == 0 {
             return Err(Error::InvalidCalls);
@@ -734,12 +714,13 @@ impl KeyleaseCore {
         Ok(id)
     }
 
-    /// Gateway-only: commit `count` served calls against a lease. Committing
-    /// more calls than are left clamps at `calls_limit` instead of overflowing.
-    ///
-    /// The `calls_committed` event keeps its
-    /// `(calls_committed, consumer, lease_id)` topic tuple and publishes
-    /// `(1, calls_used, remaining)` so indexers do not need a second read.
+    /// Gateway-only: consume calls on an active, unexpired lease, capped at its limit.
+    // Gateway-only: commit `count` served calls against a lease. Committing
+    // more calls than are left clamps at `calls_limit` instead of overflowing.
+    //
+    // The `calls_committed` event keeps its
+    // `(calls_committed, consumer, lease_id)` topic tuple and publishes
+    // `(1, calls_used, remaining)` so indexers do not need a second read.
     pub fn use_call(env: Env, lease_id: u64, count: u32) -> Result<Lease, Error> {
         let config = load_config(&env)?;
         config.gateway.require_auth();
@@ -806,7 +787,8 @@ impl KeyleaseCore {
         Ok(lease)
     }
 
-    /// Consumer exit for expired leases: refunds unused calls and closes the lease.
+    /// Stored consumer only: release an expired lease and return its refund.
+    // Consumer exit for expired leases: refunds unused calls and closes the lease.
     pub fn revoke_expired_lease(env: Env, lease_id: u64) -> Result<Lease, Error> {
         let lease = load_lease(&env, lease_id)?;
         if lease.expires_at > env.ledger().timestamp() {
@@ -815,8 +797,9 @@ impl KeyleaseCore {
         Self::revoke(env, lease_id)
     }
 
-    /// Permissionless: settle an expired or exhausted lease. The provider is
-    /// paid for consumed calls, the consumer gets the remainder back.
+    /// Permissionless: settle an expired or exhausted lease once, paying provider and refund.
+    // Permissionless: settle an expired or exhausted lease. The provider is
+    // paid for consumed calls, the consumer gets the remainder back.
     pub fn settle(env: Env, lease_id: u64) -> Result<Lease, Error> {
         let mut lease = load_lease(&env, lease_id)?;
         if lease.settled {
@@ -856,11 +839,12 @@ impl KeyleaseCore {
         Ok(lease)
     }
 
-    /// Permissionless: settle a batch of expired or exhausted leases.
-    ///
-    /// Bounded by `MAX_SETTLE_BATCH = 50`. Returns a list of settled leases.
-    /// Leases that are not yet settleable (active and unexpired) or already
-    /// settled are skipped so valid settlements in the batch still succeed.
+    /// Permissionless: settle at most 50 expired or exhausted leases atomically.
+    // Permissionless: settle a batch of expired or exhausted leases.
+    //
+    // Bounded by `MAX_SETTLE_BATCH = 50`. Returns a list of settled leases.
+    // Leases that are not yet settleable (active and unexpired) or already
+    // settled are skipped so valid settlements in the batch still succeed.
     pub fn settle_many(
         env: Env,
         ids: soroban_sdk::Vec<u64>,
@@ -877,7 +861,8 @@ impl KeyleaseCore {
         Ok(settled)
     }
 
-    /// Live lease state.
+    /// Read a lease by id, extending its storage TTL.
+    // Live lease state.
     pub fn get_lease(env: Env, lease_id: u64) -> Result<Lease, Error> {
         load_lease(&env, lease_id)
     }
@@ -978,13 +963,15 @@ impl KeyleaseCore {
         load_config(&env)
     }
 
-    /// Contract ABI version (the crate version, e.g. `"0.2.0"`). Works before
-    /// `init`, so deploy verification can check it in one simulated call.
+    /// Read the crate ABI version, including before initialization.
+    // Contract ABI version (the crate version, e.g. `"0.2.0"`). Works before
+    // `init`, so deploy verification can check it in one simulated call.
     pub fn version(env: Env) -> soroban_sdk::String {
         soroban_sdk::String::from_str(&env, CONTRACT_VERSION)
     }
 
-    /// Calls left on a lease (`0` for unknown or settled leases).
+    /// Read remaining calls, returning zero for unknown or inactive leases.
+    // Calls left on a lease (`0` for unknown or settled leases).
     pub fn remaining_calls(env: Env, lease_id: u64) -> u32 {
         match load_lease(&env, lease_id) {
             Ok(lease) if lease.active && !lease.settled => {

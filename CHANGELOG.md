@@ -10,19 +10,21 @@ with the pre-1.0 policy below. Entries are grouped as `Added`, `Changed`,
 There are no Git release tags in this repository at the time of writing.
 Version numbers below come from the checked-in manifests. The historical core
 baseline is `0.2.0`; `contracts/keylease-core/Cargo.toml` is bumped to `0.3.0`
-in `Unreleased` for the additive `extend_lease` ABI change below. The TypeScript
+in earlier `Unreleased` work; the source is now `0.4.0` for the completed
+error variants described below. The TypeScript
 packages and workspace remain at `0.1.0`.
 
 ## [Unreleased]
 
 ### Added
 
-- Two-step gateway transfer: `propose_gateway(new_gateway)` stores the
-  nominee in `DataKey::PendingGateway` (instance storage, same TTL handling as
-  `PendingAdmin`) and `accept_gateway()` requires the nominee's auth before
-  rotating `Config.gateway`. Proposals reject the admin address with
-  `SameAdminAndGateway`, can be overwritten, and emit `gateway_proposed` /
-  `gateway_changed`. The immediate `set_gateway` entry point is unchanged (#272).
+- Exhaustive public-entrypoint assertions for all 19 typed contract errors and
+  a CLI/Rust numeric mapping regression; documented minimal triggers and the
+  difference between source 0.4.0 and the older public testnet WASM.
+- Copy-paste testnet acquire/env/proxy/curl quickstart with hidden stdin seed
+  input, private session files and expected output shapes; two-replica quota
+  guidance and a browser OPTIONS troubleshooting procedure.
+
 - `docs/contract-errors.md`: every contract error code 1–16 with its exact
   variant name, typical cause, fix and CLI message, and which errors the CLI
   checks locally. Linked from the README contract error section, the
@@ -52,6 +54,18 @@ packages and workspace remain at `0.1.0`.
   `lease_extended` event.
 - Contract and troubleshooting documentation for the new entry point. The CLI
   has no `extend` command yet; call the contract directly.
+- `keylease env --export` writes `export KEY=value` assignments, and rewrites
+  managed entries with an `export` prefix consistently; `--unset` removes both
+  forms.
+- `keylease config show [--json]` prints each resolved setting with the layer
+  that supplied it (flag, environment, file or default) and never prints
+  unrelated environment values.
+- `keylease config init [--force]` writes a validated starter
+  `.keyleaserc.json` containing only non-default keys and refuses to overwrite
+  an existing file without `--force`.
+- `keylease settle` and `keylease revoke` ask for confirmation on interactive
+  terminals, showing the action, lease id and service; `--yes` skips the prompt
+  for scripted runs.
 
 ### Changed
 
@@ -65,6 +79,19 @@ packages and workspace remain at `0.1.0`.
 
 ### Fixed
 
+- Fix the compiled session-store error constructor so first acquisition can
+  create its private session file; exercise the built artifact in regression tests.
+- Restore bounds, service-index helpers, pause/admin-event definitions and
+  missing CLI/proxy wiring omitted by upstream merges. Preserve numeric error
+  codes 1–16 and append InvalidService=17, SameAdminAndGateway=18 and Paused=19;
+  bump the source contract from 0.3.0 to 0.4.0. Existing deployed WASM is not
+  upgraded by this change.
+- Keep complete contract explanations as source comments and concise summaries
+  in the embedded ABI spec, reducing WASM metadata within the unchanged size budget.
+- Separate the upstream fetch timeout (15 seconds) from the incoming request
+  deadline (300 seconds), retain response streaming/decompression, and count
+  streamed response bytes in access logs. Restore CORS configuration, command
+  dispatch and the current session-array test fixtures.
 - `keylease-core` compiles again: `main` referenced constants, error variants,
   the admin events and the service list helpers that were never defined. The
   missing error variants are appended as `InvalidService = 17`,
