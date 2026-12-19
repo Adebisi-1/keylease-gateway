@@ -39,7 +39,9 @@ pnpm contract:build # stellar contract build -> wasm32v1-none
 
 This workspace uses `pnpm-lock.yaml`. CI rejects tracked `package-lock.json`,
 `yarn.lock`, `bun.lockb` and `bun.lock` files anywhere in the repository.
-Run `pnpm install` from the workspace root to update the correct lockfile.
+Check manifest/lockfile sync locally with `bash scripts/check-pnpm-lockfile.sh`.
+If dependencies changed, run `pnpm install` from the workspace root and commit
+the updated `pnpm-lock.yaml`.
 
 ## Your first contribution: good first issues
 

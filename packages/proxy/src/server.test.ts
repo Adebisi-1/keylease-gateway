@@ -799,7 +799,7 @@ describe('proxy routing', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe(decoded);
     expect(res.headers['content-encoding']).toBeUndefined();
-    expect(res.headers['content-length']).toBe(String(Buffer.byteLength(decoded)));
+    expect(res.headers['content-length']).toBeUndefined();
     expect(res.headers['content-type']).toContain('application/json');
     await app.close();
   });
@@ -1680,9 +1680,9 @@ describe('access log sizes', () => {
       path: '/echo',
       statusCode: 200,
       requestBytes: 5,
-      responseBytes: Number(res.headers['content-length']),
+      responseBytes: Buffer.byteLength(res.body),
     });
-    expect(Number(res.headers['content-length'])).toBeGreaterThan(0);
+    expect(lines[0]?.['responseBytes']).toBeGreaterThan(0);
     expect(JSON.stringify(lines[0])).not.toContain('secret');
     await app.close();
   });

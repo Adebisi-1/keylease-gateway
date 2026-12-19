@@ -59,6 +59,10 @@ export interface RevokeDeps {
   logger?: Logger;
 }
 
+export interface ReleaseDeps {
+  createClient?: (args: ReleaseArgs) => Pick<SorobanClient, 'release'>;
+}
+
 function defaultClient(args: TransactionArgs, logger?: Logger): SorobanClient {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
