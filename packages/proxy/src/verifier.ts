@@ -69,6 +69,8 @@ export interface VerifierOptions {
   maxCacheEntries?: number;
   /** Clock in milliseconds. Defaults to `Date.now`. */
   clock?: () => number;
+  /** Allowed future drift for token `iat`, in seconds. Defaults to 60. */
+  clockSkewSeconds?: number;
   /** Cap on tracked local counters. Defaults to 10 000. */
   maxCounters?: number;
   /**
@@ -96,6 +98,7 @@ export interface VerifierStats {
 
 const BEARER_PATTERN = /^Bearer[ \t]+([^,\s]+)$/i;
 export const MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 60 * 60;
+export const DEFAULT_CLOCK_SKEW_SECONDS = 60;
 
 /** Extracts the raw token from an `Authorization` header value. */
 export function extractBearerToken(header: string | undefined | null): string | null {
@@ -126,6 +129,7 @@ export class LeaseVerifier {
   readonly serviceId?: string | undefined;
   readonly rateLimitPerMinute: number;
   private readonly clock: () => number;
+  private readonly clockSkewSeconds: number;
   private readonly maxCounters: number;
   private readonly quotaSink: QuotaSink | undefined;
   private readonly calls = new Map<string, number>();
@@ -154,6 +158,7 @@ export class LeaseVerifier {
         clock: options.clock ?? Date.now,
       });
     this.clock = options.clock ?? Date.now;
+    this.clockSkewSeconds = options.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
     this.maxCounters = options.maxCounters ?? 10_000;
     this.quotaSink = options.quotaSink;
   }
@@ -182,7 +187,10 @@ export class LeaseVerifier {
   async verify(token: string): Promise<VerificationResult> {
     let payload: SessionTokenPayload;
     try {
-      payload = verifySessionToken(token, { now: nowSeconds(this.clock) });
+      payload = verifySessionToken(token, {
+        now: nowSeconds(this.clock),
+        maxClockSkewSeconds: this.clockSkewSeconds,
+      });
     } catch (error) {
       if (error instanceof TokenVerificationError) {
         const expired = error.code === 'token_expired' || error.code === 'token_not_yet_valid';
@@ -202,6 +210,16 @@ export class LeaseVerifier {
         status: 401,
         reason: 'token_lifetime_exceeded',
         message: `token lifetime exceeds the maximum of ${MAX_TOKEN_LIFETIME_SECONDS} seconds`,
+      };
+    }
+
+    const nowSec = nowSeconds(this.clock);
+    if (payload.iat > nowSec + this.clockSkewSeconds) {
+      return {
+        ok: false,
+        status: 401,
+        reason: 'token_expired',
+        message: 'session token issued-at is in the future beyond allowed clock skew',
       };
     }
 

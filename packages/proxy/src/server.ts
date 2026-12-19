@@ -180,6 +180,11 @@ export interface ProxyOptions {
   responseHeaderTimeoutMs?: number;
   /** Expose Prometheus metrics on /metrics. Defaults to `false`. */
   metricsEnabled?: boolean;
+  /**
+   * Service id label for metrics. When omitted, verifier.serviceId or "default"
+   * is used. Cardinality is fixed to this single configured value.
+   */
+  metricsServiceId?: string;
   /** Maximum request body size in bytes. Defaults to 32 MiB. */
   maxBodyBytes?: number;
   /**
@@ -274,6 +279,11 @@ export function resolveRequestId(incoming: string | string[] | undefined): strin
 }
 
 export const METRICS_LATENCY_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
+
+/** Escape a Prometheus label value per the text exposition format. */
+export function escapePrometheusLabelValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+}
 
 export interface ForwardedRequestInit {
   method: string;
@@ -692,9 +702,16 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     requestsTotal: 0,
     requestsAllowed: 0,
     requestsDenied: new Map<string, number>(),
+    requestsByOutcome: new Map<string, number>(),
     latencyBuckets: new Array(METRICS_LATENCY_BUCKETS.length).fill(0),
     latencySum: 0,
     latencyCount: 0,
+  };
+  const metricsServiceId =
+    options.metricsServiceId ?? verifier.serviceId ?? 'default';
+  const metricsServiceLabel = escapePrometheusLabelValue(metricsServiceId);
+  const recordOutcome = (outcome: string) => {
+    metrics.requestsByOutcome.set(outcome, (metrics.requestsByOutcome.get(outcome) ?? 0) + 1);
   };
 
   const recordLatency = (seconds: number) => {
@@ -728,9 +745,11 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     // A preflight is unauthenticated by design: answer it before verification,
     // in-flight accounting and quota, so no lease call is ever consumed.
     if (isCorsPreflight(request)) {
+      recordOutcome('preflight');
       return answerPreflight(request, reply, cors);
     }
     if (maxInFlight > 0 && upstreamSlots >= maxInFlight) {
+      recordOutcome('overloaded');
       return reply
         .code(503)
         .header('cache-control', 'no-store')
@@ -756,6 +775,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   ): Promise<FastifyReply> => {
     if (isUpgradeRequest(request)) {
       // Upgrades are never proxied; refuse before the lease is verified or charged.
+      recordOutcome('upgrade_required');
       return reply
         .code(426)
         .header('connection', 'Upgrade')
@@ -772,6 +792,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         'upstream_unavailable',
         (metrics.requestsDenied.get('upstream_unavailable') ?? 0) + 1,
       );
+      recordOutcome('upstream_unavailable');
       return reply
         .code(503)
         .header('cache-control', 'no-store')
@@ -789,6 +810,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         decision.reason,
         (metrics.requestsDenied.get(decision.reason) ?? 0) + 1,
       );
+      recordOutcome(decision.reason);
       request.log.info(
         { reason: decision.reason, url: request.url, requestId: request.id },
         'request denied by lease verifier',
@@ -916,6 +938,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         const timedOut =
           error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
         request.log.error({ err: error, target }, 'upstream request failed');
+        recordOutcome(timedOut ? 'gateway_timeout' : 'bad_gateway');
         return reply
           .code(timedOut ? 504 : 502)
           .type('application/json; charset=utf-8')
@@ -928,8 +951,12 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       }
 
       recordLatency((performance.now() - startTime) / 1000);
+      recordOutcome('allowed');
 
       reply.code(response.status);
+      if (response.statusText) {
+        reply.raw.statusMessage = response.statusText;
+      }
       copyResponseHeaders(reply, response.headers);
       reply.header(REQUEST_ID_HEADER, request.id);
       reply.header('x-keylease-lease-id', decision.lease.leaseId);
@@ -989,9 +1016,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     app.get('/metrics', async (_request, reply) => {
       const verifierStats = verifier.stats();
       const lines: string[] = [
-        '# HELP keylease_requests_total Total number of proxy requests received',
+        '# HELP keylease_requests_total Total number of proxy requests by service and outcome',
         '# TYPE keylease_requests_total counter',
-        `keylease_requests_total ${metrics.requestsTotal}`,
+      ];
+      for (const [outcome, count] of metrics.requestsByOutcome.entries()) {
+        lines.push(
+          `keylease_requests_total{service="${metricsServiceLabel}",outcome="${escapePrometheusLabelValue(outcome)}"} ${count}`,
+        );
+      }
+      lines.push(
         '',
         '# HELP keylease_requests_allowed_total Total number of requests allowed by lease verifier',
         '# TYPE keylease_requests_allowed_total counter',
@@ -999,7 +1032,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         '',
         '# HELP keylease_requests_denied_total Total number of requests denied by reason',
         '# TYPE keylease_requests_denied_total counter',
-      ];
+      );
       for (const [reason, count] of metrics.requestsDenied.entries()) {
         lines.push(`keylease_requests_denied_total{error="${reason}"} ${count}`);
       }
