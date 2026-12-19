@@ -111,9 +111,10 @@ pub struct Config {
     pub token: Address,
     /// Account allowed to commit served calls (`use_call`).
     ///
-    /// Invariant: never equal to `admin`. `init` and `set_gateway` both reject
-    /// it with [`Error::SameAdminAndGateway`], so the key that commits quota
-    /// cannot also rotate roles, pause or upgrade the contract.
+    /// Invariant: never equal to `admin`. `init`, `set_gateway` and
+    /// `propose_gateway` all reject it with [`Error::SameAdminAndGateway`], so
+    /// the key that commits quota cannot also rotate roles, pause or upgrade
+    /// the contract.
     pub gateway: Address,
     pub lease_count: u64,
     /// Emergency switch for new leases. While `true`, `create_lease` fails
@@ -157,6 +158,8 @@ pub enum DataKey {
     Config,
     /// Admin nominated by the current admin, awaiting `accept_admin`.
     PendingAdmin,
+    /// Gateway nominated by the current admin, awaiting `accept_gateway`.
+    PendingGateway,
     Service(soroban_sdk::String),
     /// List of registered service IDs in insertion order (append-only).
     ServiceList,
