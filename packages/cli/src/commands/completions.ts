@@ -112,6 +112,11 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     flags: ['--prune', '--json', '--help'],
   },
   {
+    name: 'doctor',
+    summary: 'Check config, session store, RPC reachability and contract existence',
+    flags: ['--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
     name: 'completions',
     summary: 'Print a completion script for a shell',
     flags: ['--help'],

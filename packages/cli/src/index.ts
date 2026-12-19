@@ -40,6 +40,11 @@ import {
   type CompletionsArgs,
 } from './commands/completions.js';
 import {
+  doctorCommand,
+  type DoctorArgs,
+  type DoctorDeps,
+} from './commands/doctor.js';
+import {
   loadConfigFile,
   resolveConfig,
   type KeyleaseConfigFile,
@@ -79,7 +84,8 @@ export type CommandName =
   | 'release'
   | 'whoami'
   | 'sessions'
-  | 'completions';
+  | 'completions'
+  | 'doctor';
 
 export type Invocation =
   | { command: 'help' }
@@ -94,6 +100,7 @@ export type Invocation =
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'sessions'; args: SessionsArgs }
+  | { command: 'doctor'; args: DoctorArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
 export interface RunDeps {
@@ -107,6 +114,7 @@ export interface RunDeps {
   release?: unknown;
   whoami?: WhoamiDeps;
   sessions?: SessionsDeps;
+  doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
   /** Environment consulted for `KEYLEASE_*` config (default: `process.env`). */
@@ -210,6 +218,7 @@ const KNOWN_COMMANDS = [
   'release',
   'whoami',
   'sessions',
+  'doctor',
   'completions',
   'help',
   'version',
@@ -574,6 +583,16 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         args: { prune: values.prune === true, json: values.json === true },
       };
     }
+    case 'doctor': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'doctor',
+        args: {
+          ...networkArgs(values),
+          json: values.json === true,
+        },
+      };
+    }
     case 'completions': {
       const shell = positionals[0];
       if (shell === undefined) {
@@ -620,6 +639,7 @@ Usage:
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
   ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
@@ -633,6 +653,7 @@ Commands:
   release     Release an expired lease to claim the consumer refund
   whoami      Show the resolved network, contract, consumer key and stored leases
   sessions    List locally stored leases or prune expired entries
+  doctor      Check config, session store, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
 Options:
@@ -705,6 +726,9 @@ function invocationFlags(invocation: Invocation): InvocationFlags {
 
 /** Applies resolved network settings to commands that talk to Soroban RPC. */
 function withResolvedNetwork(invocation: Invocation, resolved: ResolvedConfig): Invocation {
+  // `doctor` resolves its own config so it can tell which settings were
+  // explicitly configured (and therefore whether to run network checks).
+  if (invocation.command === 'doctor') return invocation;
   if (!('args' in invocation) || !('network' in invocation.args)) return invocation;
   return {
     ...invocation,
@@ -747,14 +771,28 @@ export async function run(
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
     } else {
-      const env = deps.environment ?? process.env;
-      const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
-      const defaults = resolveConfig({ env, file });
-      const parsed = parseArgv(argv, { defaultService: defaults.service });
-      invocation = withResolvedNetwork(
-        parsed,
-        resolveConfig({ flags: invocationFlags(parsed), env, file }),
-      );
+      // `doctor` reports config problems as failed checks instead of exiting
+      // before it can print them, so it parses and resolves config itself.
+      // Try a config-free parse first; commands that need a file default (for
+      // example `env` without `--service`) fall through to the normal path.
+      let standalone: Invocation | undefined;
+      try {
+        standalone = parseArgv(argv);
+      } catch {
+        // Not parseable without config defaults; use the normal path below.
+      }
+      if (standalone?.command === 'doctor') {
+        invocation = standalone;
+      } else {
+        const env = deps.environment ?? process.env;
+        const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
+        const defaults = resolveConfig({ env, file });
+        const parsed = parseArgv(argv, { defaultService: defaults.service });
+        invocation = withResolvedNetwork(
+          parsed,
+          resolveConfig({ flags: invocationFlags(parsed), env, file }),
+        );
+      }
     }
   } catch (error) {
     if (error instanceof CliError) {
@@ -805,6 +843,13 @@ export async function run(
         return await whoamiCommand(invocation.args, io, deps.whoami);
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'doctor':
+        return await doctorCommand(invocation.args, io, {
+          cwd: deps.cwd,
+          env: deps.environment,
+          config: deps.config,
+          ...deps.doctor,
+        });
       case 'completions':
         return await completionsCommand(invocation.args, io);
     }

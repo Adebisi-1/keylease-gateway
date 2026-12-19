@@ -97,11 +97,10 @@ export class SessionStoreError extends Error {
     path: string,
   ) {
     if (code === 'locked') {
-      super(
+      message =
         `Cannot write session store at ${path}: locked. Another keylease process holds ` +
-          `${path}.lock; wait for it to finish, or delete the lock file if no keylease ` +
-          'command is running.',
-      );
+        `${path}.lock; wait for it to finish, or delete the lock file if no keylease ` +
+        'command is running.';
     } else {
       const guidance =
         code === 'missing'
@@ -109,7 +108,7 @@ export class SessionStoreError extends Error {
           : code === 'corrupt'
             ? 'Back up or repair the file, then run this command again.'
             : 'Check file permissions and try again.';
-      super(`Cannot read session store at ${path}: ${code}. ${guidance}`);
+      message = `Cannot read session store at ${path}: ${code}. ${guidance}`;
     }
     this.code = code;
     this.name = 'SessionStoreError';
