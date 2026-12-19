@@ -34,7 +34,7 @@ export READ_ONLY_SOURCE=GAVJ74TDCV5EUG3TQEBUBQLIFPY7WUM6TRVJMH5VMEB5CCYZTHDHSXGE
 ```
 
 `stellar` is [stellar-cli](https://github.com/stellar/stellar-cli) ≥ 25.2 (the
-version this repository requires to build the contract; CI installs 28.1.0).
+version this repository requires to build the contract; CI installs 30.0.1).
 `keylease` means `node packages/cli/dist/index.js` after `pnpm build`.
 
 ---
