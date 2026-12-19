@@ -59,7 +59,19 @@ packages and workspace remain at `0.1.0`.
 
 ### Fixed
 
-- No fixes in this section yet.
+- `keylease-core` compiles again: `main` referenced constants, error variants,
+  the admin events and the service list helpers that were never defined. The
+  missing error variants are appended as `InvalidService = 17`,
+  `SameAdminAndGateway = 18` and `Paused = 19`, and `create_lease` now returns
+  `Paused` while the contract is paused.
+- `set_gateway` rejects the admin's address with `SameAdminAndGateway`, the
+  same separation of roles `init` enforces (#280).
+- `register_service` rejects a `price_per_call` above `MAX_PRICE_PER_CALL`
+  (10^12 token units) with `InvalidPrice`, so an extra zero fails loudly and
+  lease totals stay far inside `i128` (#275).
+- `create_lease` rejects durations under `MIN_LEASE_DURATION` (60 seconds)
+  with `InvalidDuration`, so a lease cannot expire before its first proxied
+  request; `keylease acquire --duration` checks the same minimum (#276).
 
 ### Security
 

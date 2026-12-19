@@ -318,8 +318,8 @@ A negative percentage in the baseline column means slower throughput. Recalibrat
 
 | Command | Purpose |
 | --- | --- |
-| `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` max is 365 days |
-| `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session; `--duration` max is 365 days |
+| `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` is 60 seconds to 365 days |
+| `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session; `--duration` is 60 seconds to 365 days |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token |
 | `keylease env --service <id> [--file .env] [--lease <id>]` | Writes the temporary keys of an acquired lease into a local `.env`. Selects newest unexpired lease by default, or explicit lease via `--lease <id>` |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session |
@@ -686,10 +686,10 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `set_paused(paused)` | admin | Emergency pause: while `true`, `create_lease` fails with `Paused` before any escrow moves; existing leases keep being served, revoked and settled |
 | `propose_admin(new_admin)` | admin | Nominate the next admin; nothing changes until the nominee accepts |
 | `accept_admin()` | pending admin | Complete a handover (the nominee must authorise) and clear the pending slot |
-| `register_service(provider, service, price_per_call)` | provider | Register a new service, or re-price one you own (`price_per_call > 0`). Another provider's id → `Unauthorized` |
+| `register_service(provider, service, price_per_call)` | provider | Register a new service, or re-price one you own (`price_per_call` from 1 to `MAX_PRICE_PER_CALL` = 10^12 token units, 100,000 XLM per call on the native SAC). Another provider's id → `Unauthorized` |
 | `set_service_active(provider, service, active)` | provider | Pause / resume a service |
 | `quote(service, calls)` | – | Price of a batch in token smallest units |
-| `create_lease(consumer, service, calls, duration)` | consumer | Pulls `calls × price_per_call` into escrow, returns `u64` lease id. `consumer` must not be the contract itself; `duration` must be 1 to 31,536,000 seconds (1 year) |
+| `create_lease(consumer, service, calls, duration)` | consumer | Pulls `calls × price_per_call` into escrow, returns `u64` lease id. `consumer` must not be the contract itself; `duration` must be 60 (`MIN_LEASE_DURATION`) to 31,536,000 seconds (1 year) |
 | `extend_lease(lease_id, extra_calls, extra_duration)` | consumer | Extends an active, unexpired, unsettled lease. At least one argument must be nonzero; a zero value leaves that dimension unchanged. Pulls `extra_calls × price_per_call` into the same escrow, grows `calls_limit`, `expires_at` and `price_paid`, and emits `lease_extended`. No CLI command is wired up yet |
 | `use_call(lease_id, count)` | gateway | Commits served calls (clamped at `calls_limit`); emits `calls_committed` with `(calls_used, remaining)` |
 | `revoke(lease_id)` | consumer | Refunds unused calls immediately |
@@ -752,8 +752,10 @@ executable of this contract instance via the Soroban deployer
 balance, instance storage and every persistent entry are untouched. The wasm
 must already be uploaded (`stellar contract upload`), otherwise the host traps
 and nothing changes. The swap applies when the invocation succeeds, and
-`contract_updated` (topics `(contract_updated, admin)`, data `new_wasm_hash`)
-is published in the same invocation. Executable references are deliberately not
+`contract_updated` (topics `(contract_updated, admin)`, data a map
+`{ new_wasm_hash, previous_version }`, where `previous_version` is the
+`version()` of the code being replaced) is published in the same invocation.
+See the [runbook](./docs/runbook.md#6-watching-contract-upgrades). Executable references are deliberately not
 accepted. The risk model is in [SECURITY.md](./SECURITY.md#contract-upgrades).
 
 **Migration note (0.2.0 → 0.3.0).** 0.3.0 is additive: it adds the `upgrade`
@@ -856,7 +858,10 @@ checks locally:
 | 9 | `AlreadySettled` | Escrow already paid out; also rejects `extend_lease` |
 | 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation; `extend_lease` uses 10 when both extension arguments are zero or `calls_limit` would overflow, 11 when expiry would overflow and 13 when the top-up price would overflow |
 | 15 | `InvalidConsumer` | `create_lease` consumer is the contract's own address |
-| 16 | `SameAdminAndGateway` | `init` rejects identical admin and gateway addresses |
+| 16 | `BatchTooLarge` | `settle_many` got more than `MAX_SETTLE_BATCH` (50) ids |
+| 17 | `InvalidService` | Service id is empty, over 64 bytes or has a byte outside `[A-Za-z0-9._-]` |
+| 18 | `SameAdminAndGateway` | `init` or `set_gateway` was given the admin's address as gateway |
+| 19 | `Paused` | `create_lease` while the admin has paused new leases |
 
 `extend_lease` reuses the existing typed errors rather than adding a variant:
 code 5 for an unknown lease, 6 for an inactive lease, 7 for an expired lease and
