@@ -30,7 +30,7 @@ pnpm contract:build # stellar contract build -> wasm32v1-none
 > `pnpm typecheck` builds first because `@keylease/proxy` type-checks against
 > the CLI's emitted `.d.ts` files.
 
-> The contract needs `stellar-cli` v25.2.0+ (`soroban-sdk` 29 requires it for
+> The contract needs `stellar-cli` v30.0.0+ (`soroban-sdk` 30 requires it for
 > the wasm build) and the `wasm32v1-none` Rust target. CI installs both.
 
 > Stuck on a CLI code, contract trap (`Error(Contract, #n)`) or a proxy 401/403?

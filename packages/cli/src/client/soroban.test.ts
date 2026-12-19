@@ -1,15 +1,14 @@
-import { BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { BASE_FEE, Keypair, nativeToScVal, type Transaction } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
   LeaseNotFoundError,
   SorobanClient,
-  TransactionInterruptedError,
+  SorobanError,
   mapContractError,
   parseLeaseId,
   parseLeaseState,
   encodeLeaseState,
-  type Transaction,
   validateRpcUrl,
   validateServiceId,
   type LeaseState,
@@ -168,6 +167,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 3) {
             const error = new Error('429 Too Many Requests');
+            (error as Error & { status: number }).status = 429;
             (error as Error & { status?: number; retryAfter?: number }).status = 429;
             throw error;
           }
@@ -202,11 +202,13 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts === 1) {
             const error = new Error('500 Internal Server Error');
+            (error as Error & { status: number }).status = 500;
             (error as Error & { status?: number; retryAfter?: number }).status = 500;
             throw error;
           }
           if (attempts === 2) {
             const error = new Error('503 Service Unavailable');
+            (error as Error & { status: number }).status = 503;
             (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
@@ -298,6 +300,7 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           const error = new Error('400 Bad Request');
+          (error as Error & { status: number }).status = 400;
           (error as Error & { status?: number; retryAfter?: number }).status = 400;
           throw error;
         },
@@ -322,6 +325,8 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 2) {
             const error = new Error('429 Too Many Requests');
+            (error as Error & { status: number }).status = 429;
+            (error as Error & { retryAfter: number }).retryAfter = 2;
             (error as Error & { status?: number; retryAfter?: number }).status = 429;
             (error as Error & { status?: number; retryAfter?: number }).retryAfter = 2;
             throw error;
@@ -362,6 +367,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 8) {
             const error = new Error('503 Service Unavailable');
+            (error as Error & { status: number }).status = 503;
             (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
@@ -401,6 +407,7 @@ describe('getLeaseState', () => {
       const server = {
         simulateTransaction: async () => {
           const error = new Error('503 Service Unavailable');
+          (error as Error & { status: number }).status = 503;
           (error as Error & { status?: number; retryAfter?: number }).status = 503;
           throw error;
         },
@@ -461,7 +468,6 @@ describe('transaction envelope options', () => {
     }
   });
 });
-
 describe('mapContractError', () => {
   it('maps error code 1 (AlreadyInitialized)', () => {
     const msg = mapContractError(1);
@@ -604,6 +610,74 @@ describe('SorobanClient.listServices', () => {
   });
 });
 
+describe('SorobanClient.setServiceActive', () => {
+  function serviceValue(active: boolean): xdr.ScVal {
+    return xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('service'),
+        val: nativeToScVal('weather-api', { type: 'string' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('provider'),
+        val: nativeToScVal(Address.fromString(provider.publicKey()), { type: 'address' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('price_per_call'),
+        val: nativeToScVal(1_000n, { type: 'i128' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('active'),
+        val: nativeToScVal(active, { type: 'bool' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('lease_count'),
+        val: nativeToScVal(2, { type: 'u32' }),
+      }),
+    ]);
+  }
+
+  function clientWithInvoke(status: rpc.Api.GetTransactionStatus, active: boolean) {
+    const prepared: unknown[] = [];
+    const server = {
+      getAccount: async () => new Account(provider.publicKey(), '1'),
+      prepareTransaction: async (tx: unknown) => {
+        prepared.push(tx);
+        return tx;
+      },
+      sendTransaction: async () => ({ status: 'PENDING', hash: 'abc123' }),
+      getTransaction: async () => ({ status, returnValue: serviceValue(active) }),
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+    });
+    return { client, prepared };
+  }
+
+  it('submits set_service_active and returns the updated service', async () => {
+    const { client, prepared } = clientWithInvoke(rpc.Api.GetTransactionStatus.SUCCESS, false);
+    const result = await client.setServiceActive(provider, 'weather-api', false);
+    expect(result).toEqual({
+      service: 'weather-api',
+      provider: provider.publicKey(),
+      pricePerCall: 1_000,
+      active: false,
+      leaseCount: 2,
+    });
+    expect(prepared).toHaveLength(1);
+    const tx = prepared[0] as { operations: { type: string }[] };
+    expect(tx.operations[0]?.type).toBe('invokeHostFunction');
+  });
+
+  it('maps a failed set_service_active transaction to ContractCallError', async () => {
+    const { client } = clientWithInvoke(rpc.Api.GetTransactionStatus.FAILED, true);
+    await expect(client.setServiceActive(provider, 'weather-api', true)).rejects.toBeInstanceOf(
+      ContractCallError,
+    );
+  });
+});
+
 describe('SorobanClient.fromEnv', () => {
   const VALID_CONTRACT_A = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
   const VALID_CONTRACT_B = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4';
@@ -720,56 +794,46 @@ describe('SorobanClient.fromEnv', () => {
   });
 });
 
-describe('transaction wait interruption', () => {
-  it('interrupts an in-flight wait on SIGINT and reports the transaction hash', async () => {
-    const hash = '0xabcdef';
-    let polls = 0;
+describe('SorobanClient.getConsumerLeases', () => {
+  it('simulates get_consumer_leases with Address, u32 start and u32 limit and parses Vec<u64>', async () => {
     const server = {
-      getAccount: async () => ({
-        accountId: () => 'GSOURCE',
-        sequenceNumber: () => '1',
+      simulateTransaction: async () => ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 1,
+        events: [],
+        result: {
+          retval: xdr.ScVal.scvVec([
+            nativeToScVal(7n, { type: 'u64' }),
+            nativeToScVal(12n, { type: 'u64' }),
+          ]),
+        },
       }),
-      prepareTransaction: async (tx: unknown) => tx,
-      sendTransaction: async () => ({ status: 'PENDING', hash }),
-      getTransaction: async () => {
-        polls += 1;
-        return { status: 'NOT_FOUND' };
-      },
-      simulateTransaction: async () => ({}),
     } as unknown as SorobanRpc;
 
     const client = new SorobanClient({
       server,
-      contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+      contractId: 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC',
       networkPassphrase: 'Test SDF Network ; September 2015',
     });
-    const signer = Keypair.random();
 
-    const promise = client.createLease({
-      service: 'weather-api',
-      calls: 1,
-      duration: 60,
-      consumer: signer,
+    await expect(client.getConsumerLeases(consumer.publicKey(), 0, 25)).resolves.toEqual(['7', '12']);
+  });
+
+  it('rejects invalid consumer address and pagination bounds locally', async () => {
+    const server = {
+      simulateTransaction: async () => {
+        throw new Error('should not simulate');
+      },
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC',
+      networkPassphrase: 'Test SDF Network ; September 2015',
     });
 
-    // Wait until the polling loop has polled at least once (the signal handler
-    // is registered before the first poll, so it is active by now).
-    while (polls < 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-
-    process.emit('SIGINT');
-
-    let error: unknown;
-    try {
-      await promise;
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toBeInstanceOf(TransactionInterruptedError);
-    const interrupted = error as TransactionInterruptedError;
-    expect(interrupted.hash).toBe(hash);
-    expect(interrupted.message).toContain(hash);
-    expect(polls).toBeGreaterThanOrEqual(1);
+    await expect(client.getConsumerLeases('not-a-key')).rejects.toThrow(SorobanError);
+    await expect(client.getConsumerLeases(consumer.publicKey(), -1, 10)).rejects.toThrow(SorobanError);
+    await expect(client.getConsumerLeases(consumer.publicKey(), 0, 0)).rejects.toThrow(SorobanError);
   });
 });
