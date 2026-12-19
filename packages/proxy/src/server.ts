@@ -183,6 +183,17 @@ export interface ProxyOptions {
   circuitBreaker?: CircuitBreaker;
   /** Injected clock for testing. */
   clock?: () => number;
+  /**
+   * When `true`, validate and forward W3C `traceparent` / `tracestate` headers
+   * from the client, or generate a fresh traceparent when the client sent none.
+   * Defaults to `false`.
+   */
+  forwardTraceHeaders?: boolean;
+  /**
+   * Optional quota sink. When provided and `metricsEnabled` is true, flush
+   * counters and pending-call gauges are rendered in /metrics.
+   */
+  quotaSink?: { stats(): { flushSuccesses: number; flushFailures: number; pendingCalls: number; pendingLeases: number } } | undefined;
 }
 
 export const DEFAULT_MAX_IN_FLIGHT = 1024;
@@ -192,7 +203,50 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_RESPONSE_HEADER_TIMEOUT_MS = 15_000;
 
 const REQUEST_ID_HEADER = 'x-request-id';
-const VALID_REQUEST_ID = /^[A-Za-z0-9._:~+=/-]{1,128}$/;
+const VALID_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Applies `Cache-Control: no-store` to a denial or error reply so that shared
+ * caches (CDNs, reverse proxies) never replay a per-token denial.  Only set
+ * when no `Cache-Control` header has been placed already (upstream responses
+ * arrive through `copyResponseHeaders` which must not be overridden).
+ */
+export function applyNoCacheToErrorReply(reply: FastifyReply): FastifyReply {
+  if (!reply.hasHeader('cache-control')) {
+    reply.header('cache-control', 'no-store');
+  }
+  return reply;
+}
+
+/**
+ * W3C traceparent format: version-traceid-parentid-flags
+ * https://www.w3.org/TR/trace-context/#traceparent-header-field-values
+ */
+const TRACEPARENT_RE =
+  /^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i;
+
+/**
+ * Returns `traceparent` unchanged if it matches the W3C format, otherwise
+ * `undefined`.  An all-zero trace-id is invalid per the spec.
+ */
+export function validateTraceparent(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const lower = value.toLowerCase();
+  if (!TRACEPARENT_RE.test(lower)) return undefined;
+  // All-zero trace-id is explicitly invalid (§3.2.2.3)
+  if (lower.slice(3, 35) === '0'.repeat(32)) return undefined;
+  return lower;
+}
+
+/**
+ * Generates a fresh W3C traceparent with a random 128-bit trace-id,
+ * a zero parent-id and flags=01 (sampled).
+ * A single UUID supplies the 32 hex-char trace-id (128 bits, dashes stripped).
+ */
+export function generateTraceparent(): string {
+  const traceId = randomUUID().replace(/-/g, '');
+  return `00-${traceId}-0000000000000000-01`;
+}
 
 /** Returns the inbound request id when it is safe to reuse, otherwise a fresh one. */
 export function resolveRequestId(incoming: string | string[] | undefined): string {
@@ -541,6 +595,9 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   const drainWaiters = new Set<() => void>();
   const settleInFlight = new WeakMap<FastifyRequest, () => void>();
 
+  /** Stores the resolved traceparent per request when forwardTraceHeaders is on. */
+  const requestTraceparent = new WeakMap<FastifyRequest['raw'], string>();
+
   app.addHook('onRequest', async (request, reply) => {
     inFlightRequests += 1;
     let settled = false;
@@ -591,6 +648,9 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         requestBytes: Number.isFinite(requestBytes) ? requestBytes : 0,
         responseBytes: Number.isFinite(responseBytes) ? responseBytes : 0,
         durationMs: Math.round(reply.elapsedTime),
+        ...(requestTraceparent.has(request.raw)
+          ? { traceId: requestTraceparent.get(request.raw)!.split('-')[1] }
+          : {}),
       },
       'access',
     );
@@ -648,6 +708,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     if (maxInFlight > 0 && upstreamSlots >= maxInFlight) {
       return reply
         .code(503)
+        .header('cache-control', 'no-store')
         .header('retry-after', '1')
         .type('application/json; charset=utf-8')
         .send({
@@ -688,6 +749,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       );
       return reply
         .code(503)
+        .header('cache-control', 'no-store')
         .header('retry-after', String(circuitBreaker.getRetryAfterSeconds()))
         .type('application/json; charset=utf-8')
         .send({
@@ -707,6 +769,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         'request denied by lease verifier',
       );
       const deniedReply = reply.code(decision.status).type('application/json; charset=utf-8');
+      applyNoCacheToErrorReply(deniedReply);
       if (decision.status === 503) {
         deniedReply.header('retry-after', String(verificationRetryAfterSeconds));
       } else if (decision.status === 429 && decision.retryAfter !== undefined) {
@@ -759,6 +822,16 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       upstreamSignals.push(responseHeaderAbortController.signal);
     }
 
+    // Resolve the traceparent for this request (validate inbound or generate).
+    let traceparentValue: string | undefined;
+    if (forwardTraceHeaders) {
+      const inbound = Array.isArray(request.headers['traceparent'])
+        ? request.headers['traceparent'][0]
+        : request.headers['traceparent'];
+      traceparentValue = validateTraceparent(inbound) ?? generateTraceparent();
+      requestTraceparent.set(request.raw, traceparentValue);
+    }
+
     const init: ForwardedRequestInit = {
       method,
       headers: {
@@ -771,6 +844,10 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         'x-forwarded-proto': request.protocol,
         'x-keylease-lease-id': decision.lease.leaseId,
         'x-keylease-calls-remaining': String(decision.remainingCalls),
+        ...(traceparentValue !== undefined ? { traceparent: traceparentValue } : {}),
+        ...(forwardTraceHeaders && typeof request.headers['tracestate'] === 'string'
+          ? { tracestate: request.headers['tracestate'] }
+          : {}),
       },
       body: payload,
       signal: AbortSignal.any(upstreamSignals),
@@ -911,6 +988,27 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         `keylease_upstream_latency_seconds_count ${metrics.latencyCount}`,
         '',
       );
+      if (options.quotaSink !== undefined) {
+        const qs = options.quotaSink.stats();
+        lines.push(
+          '# HELP keylease_quota_flush_successes_total Total successful on-chain quota commits',
+          '# TYPE keylease_quota_flush_successes_total counter',
+          `keylease_quota_flush_successes_total ${qs.flushSuccesses}`,
+          '',
+          '# HELP keylease_quota_flush_failures_total Total failed on-chain quota commits',
+          '# TYPE keylease_quota_flush_failures_total counter',
+          `keylease_quota_flush_failures_total ${qs.flushFailures}`,
+          '',
+          '# HELP keylease_quota_pending_calls Calls buffered and not yet committed on-chain',
+          '# TYPE keylease_quota_pending_calls gauge',
+          `keylease_quota_pending_calls ${qs.pendingCalls}`,
+          '',
+          '# HELP keylease_quota_pending_leases Distinct leases with calls pending in the current batch',
+          '# TYPE keylease_quota_pending_leases gauge',
+          `keylease_quota_pending_leases ${qs.pendingLeases}`,
+          '',
+        );
+      }
       return reply
         .code(200)
         .type('text/plain; version=0.0.4; charset=utf-8')
