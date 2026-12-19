@@ -1045,6 +1045,53 @@ fn reads_extend_the_ttl_of_leases_services_and_config() {
 }
 
 #[test]
+fn checking_initialization_avoids_config_deserialization_and_preserves_ttl() {
+    use crate::{ensure_initialized, load_config, DataKey, EXTEND_TO, MIN_TTL};
+    use soroban_sdk::testutils::storage::Instance;
+
+    let h = setup();
+    let measure = |read_config: bool| {
+        let mut budget = h.env.budget();
+        budget.reset_unlimited();
+        h.env.as_contract(&h.contract_id, || {
+            if read_config {
+                load_config(&h.env).unwrap();
+            } else {
+                ensure_initialized(&h.env).unwrap();
+            }
+        });
+        h.env.budget().cpu_instruction_cost()
+    };
+
+    let config_read_cost = measure(true);
+    let initialized_check_cost = measure(false);
+    assert!(
+        initialized_check_cost < config_read_cost,
+        "presence check cost {initialized_check_cost} must be below full Config read cost {config_read_cost}"
+    );
+    std::println!(
+        "config init guard CPU instructions: presence={initialized_check_cost}, full read={config_read_cost}"
+    );
+
+    h.env
+        .ledger()
+        .with_mut(|li| li.sequence_number += EXTEND_TO - MIN_TTL + 1);
+    let config_ttl = || {
+        h.env
+            .as_contract(&h.contract_id, || h.env.storage().instance().get_ttl())
+    };
+    assert!(config_ttl() < MIN_TTL);
+    h.env
+        .as_contract(&h.contract_id, || ensure_initialized(&h.env).unwrap());
+    assert!(config_ttl() >= MIN_TTL);
+
+    let config: crate::Config = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().instance().get(&DataKey::Config).unwrap()
+    });
+    assert_eq!(config.admin, h.admin);
+}
+
+#[test]
 fn admin_transfer_is_two_step() {
     let h = setup();
     let next = Address::generate(&h.env);
@@ -1399,8 +1446,16 @@ mod consumer_lease_index {
             SVec::new(&h.env)
         );
         assert_eq!(
+            h.client.get_consumer_leases(&h.consumer, &6, &2),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
             h.client
                 .get_consumer_leases(&h.consumer, &u32::MAX, &u32::MAX),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
+            h.client.get_consumer_leases(&h.consumer, &u32::MAX, &1),
             SVec::new(&h.env)
         );
         // Zero limit is an empty page, not an error.
@@ -1513,6 +1568,114 @@ mod consumer_lease_index {
         assert!(ttl(&entry_key) < MIN_TTL);
 
         h.client.get_consumer_leases(&h.consumer, &0, &10);
+        assert!(ttl(&count_key) >= MIN_TTL);
+        assert!(ttl(&entry_key) >= MIN_TTL);
+    }
+}
+
+/// Provider-specific service index (#274).
+mod provider_service_index {
+    use super::*;
+    use crate::{DataKey, EXTEND_TO, MAX_PROVIDER_SERVICES_PAGE, MIN_TTL};
+    use soroban_sdk::{testutils::storage::Persistent, vec, Vec as SVec};
+
+    fn service(env: &Env, id: &str) -> String {
+        String::from_str(env, id)
+    }
+
+    fn register_service(h: &Harness, provider: &Address, id: &str) {
+        h.client
+            .register_service(provider, &service(&h.env, id), &1_000);
+    }
+
+    #[test]
+    fn provider_pages_are_isolated_and_keep_registration_order() {
+        let h = setup();
+        let other_provider = Address::generate(&h.env);
+        register_service(&h, &h.provider, "weather");
+        register_service(&h, &other_provider, "billing");
+        register_service(&h, &h.provider, "maps");
+        // Repricing an existing service must not append a duplicate entry.
+        h.client
+            .register_service(&h.provider, &service(&h.env, "weather"), &2_000);
+
+        assert_eq!(
+            h.client.list_provider_services(&h.provider, &0, &10),
+            vec![&h.env, service(&h.env, "weather"), service(&h.env, "maps")]
+        );
+        assert_eq!(
+            h.client.list_provider_services(&other_provider, &0, &10),
+            vec![&h.env, service(&h.env, "billing")]
+        );
+    }
+
+    #[test]
+    fn pages_clamp_and_return_empty_for_zero_or_out_of_range_requests() {
+        let h = setup();
+        for index in 0..=MAX_PROVIDER_SERVICES_PAGE {
+            let id = std::format!("service-{index}");
+            register_service(&h, &h.provider, &id);
+        }
+
+        let first = h.client.list_provider_services(&h.provider, &0, &u32::MAX);
+        assert_eq!(first.len(), MAX_PROVIDER_SERVICES_PAGE);
+        assert_eq!(first.get(0), Some(service(&h.env, "service-0")));
+        assert_eq!(
+            first.get(MAX_PROVIDER_SERVICES_PAGE - 1),
+            Some(service(
+                &h.env,
+                &std::format!("service-{}", MAX_PROVIDER_SERVICES_PAGE - 1)
+            ))
+        );
+        assert_eq!(
+            h.client
+                .list_provider_services(&h.provider, &MAX_PROVIDER_SERVICES_PAGE, &10)
+                .len(),
+            1
+        );
+        assert_eq!(
+            h.client.list_provider_services(&h.provider, &0, &0),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
+            h.client
+                .list_provider_services(&h.provider, &(MAX_PROVIDER_SERVICES_PAGE + 1), &10),
+            SVec::new(&h.env)
+        );
+        assert_eq!(
+            h.client
+                .list_provider_services(&h.provider, &u32::MAX, &u32::MAX),
+            SVec::new(&h.env)
+        );
+
+        let nobody = Address::generate(&h.env);
+        assert_eq!(
+            h.client.list_provider_services(&nobody, &0, &10),
+            SVec::new(&h.env)
+        );
+    }
+
+    #[test]
+    fn provider_index_entries_receive_and_extend_ttl() {
+        let h = setup();
+        register_service(&h, &h.provider, "weather");
+        let count_key = DataKey::ProviderServices(h.provider.clone());
+        let entry_key = DataKey::ProviderService(h.provider.clone(), 0);
+        let ttl = |key: &DataKey| {
+            h.env
+                .as_contract(&h.contract_id, || h.env.storage().persistent().get_ttl(key))
+        };
+
+        assert!(ttl(&count_key) >= MIN_TTL);
+        assert!(ttl(&entry_key) >= MIN_TTL);
+
+        h.env
+            .ledger()
+            .with_mut(|li| li.sequence_number += EXTEND_TO - MIN_TTL + 1);
+        assert!(ttl(&count_key) < MIN_TTL);
+        assert!(ttl(&entry_key) < MIN_TTL);
+
+        h.client.list_provider_services(&h.provider, &0, &10);
         assert!(ttl(&count_key) >= MIN_TTL);
         assert!(ttl(&entry_key) >= MIN_TTL);
     }
