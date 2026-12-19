@@ -172,11 +172,27 @@ The issue templates encode the effort scheme used by this repository:
 | `high_issue.md` | `size/high`, `points/200` | Cross-cutting / security | 200 |
 
 Other labels in use: `documentation`, `enhancement`, `bug`, `security`,
-`good first issue`, `help wanted`, `Stellar Wave`, and the area labels
+`good first issue`, `help wanted`, `Stellar Wave`, `skip-changelog`, and the area labels
 `area/cli`, `area/proxy`, `area/contract`, `area/docs`, `area/ci`. Security and
 cross-cutting work belongs in a **high** issue or a private report per
 [SECURITY.md](./SECURITY.md). Points describe the template's estimate, not a
 payment.
+
+#### Changelog check (`CHANGELOG.md`)
+
+Pull requests carrying a user-facing label (`enhancement`, `bug`, or `security`)
+must add at least one line under `## [Unreleased]` in [CHANGELOG.md](./CHANGELOG.md).
+The CI workflow (`.github/workflows/changelog-check.yml`, backed by
+`scripts/changelog-check.mjs`) skips:
+
+- PRs carrying the `skip-changelog` label (for internal refactors or changes that
+  need no release note);
+- docs-only PRs (markdown, `docs/`, `.lycheeignore`, `_typos.toml`, `LICENSE`);
+- `chore` / `dependencies` PRs that do not touch package or contract source code.
+
+Note that `wave-*`, `size/*`, `points/*`, and `area/*` labels are metadata/effort
+markers rather than change types and do not trigger the changelog requirement on
+their own.
 
 ### What a reviewable PR looks like
 
@@ -188,7 +204,8 @@ payment.
 - [ ] `pnpm lint`, `pnpm build`, `pnpm -r typecheck` and `pnpm test` pass; contract
       changes also pass `pnpm contract:test` and `pnpm contract:build`.
 - [ ] `README.md` / `CONTRIBUTING.md` and docs are updated when behaviour or
-      config changed; changelog entries are added for shipped changes.
+      config changed; changelog entries are added under `## [Unreleased]` in
+      `CHANGELOG.md` for user-facing PRs (or `skip-changelog` is applied).
 - [ ] No secrets, private keys, session tokens or `.env` files are committed.
 - [ ] The diff can be reviewed in one sitting; if it cannot, say why in the PR.
 
@@ -198,7 +215,7 @@ payment.
 contracts/keylease-core/src
   lib.rs                   Soroban contract: init, services, leases, escrow,
                            use_call, settle, revoke, views
-  test.rs                  contract tests (SAC mock, auth, settlement maths)
+  test.rs                  contract tests (SAC mock, auth, settlement maths, ABI version)
 packages/cli/src
   index.ts                 argv parsing + dispatch (pure, unit tested)
   token.ts                 ed25519 session bearer token codec

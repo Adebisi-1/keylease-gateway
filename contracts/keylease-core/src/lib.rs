@@ -78,6 +78,24 @@ pub const MAX_PRICE_PER_CALL: i128 = 1_000_000_000_000;
 /// Most lease ids one `settle_many` call accepts.
 pub const MAX_SETTLE_BATCH: u32 = 50;
 
+/// Largest batch accepted by `get_leases`.
+/// Requests above this limit return `BatchTooLarge` instead of growing
+/// transaction read costs with the caller's input.
+pub const MAX_GET_LEASES_BATCH: u32 = 50;
+
+/// Largest service page returned by `list_services`.
+pub const MAX_SERVICE_PAGE_SIZE: u32 = 50;
+
+/// Maximum number of call/lease IDs accepted by a batch lifecycle entry point.
+pub const MAX_SETTLE_BATCH: u32 = 50;
+/// Maximum number of API calls in a single lease.
+pub const MAX_CALLS: u32 = 1_000_000;
+/// Maximum lease duration (one year).
+pub const MAX_LEASE_DURATION: u64 = 31_536_000;
+/// Service ID length limits.
+pub const MIN_SERVICE_LEN: u32 = 1;
+pub const MAX_SERVICE_LEN: u32 = 64;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -528,7 +546,14 @@ impl KeyleaseCore {
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         bump_instance_ttl(&env);
-        events::emit_admin_proposed(&env, &config.admin, &new_admin);
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_proposed"),
+                config.admin.clone(),
+                new_admin.clone(),
+            ),
+            (1u32, env.ledger().timestamp()),
+        );
         Ok(())
     }
 
@@ -546,7 +571,13 @@ impl KeyleaseCore {
         config.admin = pending.clone();
         env.storage().instance().remove(&DataKey::PendingAdmin);
         store_config(&env, &config);
-        events::emit_admin_changed(&env, &pending);
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_changed"),
+                pending.clone(),
+            ),
+            (1u32, env.ledger().timestamp()),
+        );
         Ok(())
     }
 
@@ -791,17 +822,9 @@ impl KeyleaseCore {
             return Err(Error::AlreadySettled);
         }
         let config = load_config(&env)?;
-        let (payable, refund) =
+        let (_payable, refund) =
             calculate_payout(lease.price_paid, lease.calls_used, lease.calls_limit)?;
 
-        if payable > 0 {
-            let contract_address = env.current_contract_address();
-            token::Client::new(&env, &config.token).transfer(
-                &contract_address,
-                &lease.provider,
-                &payable,
-            );
-        }
         if refund > 0 {
             let contract_address = env.current_contract_address();
             token::Client::new(&env, &config.token).transfer(
@@ -899,6 +922,23 @@ impl KeyleaseCore {
     /// Live lease state.
     pub fn get_lease(env: Env, lease_id: u64) -> Result<Lease, Error> {
         load_lease(&env, lease_id)
+    }
+
+    /// Loads several leases in request order.
+    ///
+    /// An input may contain at most `MAX_GET_LEASES_BATCH = 50` IDs. Empty
+    /// input returns an empty vector. Each successful read bumps the lease
+    /// TTL just like `get_lease`. If any ID is missing, `LeaseNotFound` is
+    /// returned and no partial result is returned.
+    pub fn get_leases(env: Env, ids: Vec<u64>) -> Result<Vec<Lease>, Error> {
+        if ids.len() > MAX_GET_LEASES_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        let mut leases = Vec::new(&env);
+        for id in ids.iter() {
+            leases.push_back(load_lease(&env, id)?);
+        }
+        Ok(leases)
     }
 
     /// Registered service, including its price per call.

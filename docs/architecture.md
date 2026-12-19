@@ -39,6 +39,96 @@ sequenceDiagram
     P->>X: use_call(2, n)   (batched, gateway-signed)
 ```
 
+### Proxied request verification sequence
+
+The diagram below traces a single proxied request through
+`packages/proxy/src/server.ts`, `packages/proxy/src/verifier.ts`,
+`packages/cli/src/token.ts`, `packages/proxy/src/cache.ts`, and
+`packages/proxy/src/quota.ts`, including cache hits/misses, single-flight RPC
+coalescing, denial branches, and asynchronous `use_call` batching:
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant P as Proxy server
+    participant V as LeaseVerifier
+    participant Cache as TTL and Denial Cache
+    participant RPC as Soroban RPC / keylease-core
+    participant Q as OnChainQuota
+    participant U as Upstream API
+
+    C->>P: HTTP request with Authorization Bearer token
+    P->>V: verifyAuthorization(header)
+    V->>V: Extract Bearer token and verify kls1 payload, ed25519 signature, iat/exp
+
+    alt Missing, malformed, or forged token
+        V-->>P: 401 missing_token or invalid_token
+        P-->>C: 401 JSON error
+    else Token expired or iat beyond clock skew
+        V-->>P: 401 token_expired
+        P-->>C: 401 JSON error
+    else Token valid offline
+        V->>Cache: Lookup lease_id (or serviceId:leaseId)
+        alt Cache HIT
+            Cache-->>V: Cached LeaseState
+        else Cache MISS
+            V->>Cache: Check denialCache (missing leases cached up to 5s)
+            alt Denial cache HIT
+                Cache-->>V: Cached LeaseNotFoundError
+                V-->>P: 403 lease_not_found
+                P-->>C: 403 JSON error
+            else Single-flight RPC read
+                Note over V,RPC: Coalesces concurrent misses for the same key via inFlight map
+                V->>RPC: Simulate get_lease(lease_id)
+                alt Lease does not exist
+                    RPC-->>V: LeaseNotFoundError
+                    V->>Cache: Store in denialCache (min(ttl, 5s))
+                    V-->>P: 403 lease_not_found
+                    P-->>C: 403 JSON error
+                else RPC unreachable or error
+                    RPC-->>V: RPC error (fail closed)
+                    V-->>P: 503 verification_unavailable (Retry-After)
+                    P-->>C: 503 JSON error
+                else LeaseState returned
+                    RPC-->>V: LeaseState
+                    V->>Cache: Store with TTL min(KEYLEASE_CACHE_TTL_MS, untilExpiry)
+                end
+            end
+        end
+
+        Note over V: Validate service, ownership, status, expiry, and quota in order
+        alt Wrong service (KEYLEASE_SERVICE_ID mismatch)
+            V-->>P: 403 lease_service_mismatch
+            P-->>C: 403 JSON error
+        else Consumer mismatch
+            V-->>P: 403 consumer_mismatch
+            P-->>C: 403 JSON error
+        else Lease revoked or inactive
+            V-->>P: 403 lease_inactive
+            P-->>C: 403 JSON error
+        else Lease expired on chain
+            V-->>P: 403 lease_expired
+            P-->>C: 403 JSON error
+        else Quota exhausted (max(callsUsed, localCalls) >= callsLimit)
+            V-->>P: 403 quota_exhausted
+            P-->>C: 403 JSON error
+        else Rate limit exceeded (optional per-lease bucket)
+            V-->>P: 429 rate_limited (Retry-After, quota untouched)
+            P-->>C: 429 JSON error
+        else Admitted
+            V->>V: Increment local counter (consume)
+            V->>Q: record(lease_id) (fire-and-forget enqueue)
+            V-->>P: ok (lease, remainingCalls)
+            P->>U: Forward sanitized request + x-keylease-* headers
+            U-->>P: Upstream response
+            P-->>C: Response + x-keylease-lease-id, x-keylease-calls-remaining
+        end
+    end
+
+    Note over Q,RPC: Asynchronous batch commit (does not block the client response)
+    Q->>RPC: Batched use_call(lease_id, count) on batch size, flush interval, or close()
+```
+
 The five trust boundaries, plus the untrusted upstream response source:
 
 ```mermaid
@@ -140,6 +230,49 @@ proxy is not a content filter or a trust boundary for upstream data.
 | **Consumer keys and credentials** (Stellar secret seed, `kls1` token, `.keylease/sessions.json`) | Client machine / CI secret store; tokens travel in `Authorization` headers | The holder; the CLI writes the session store with mode `0600` but does not encrypt it |
 | **Operator credentials** (`gateway` seed, `admin` key) | Proxy environment / deployment secret store | Their holders; a leaked gateway key can burn quota but not move escrow; a leaked admin key can rotate the gateway |
 | **Service registry** (provider, `price_per_call`, `active`) | Contract persistent storage | Any funded account can (re)register a service id with its own auth via `register_service`; `set_service_active` is limited to the recorded provider |
+
+## Contract storage layout and TTL strategy
+
+The `DataKey` variants in `contracts/keylease-core/src/lib.rs` identify the
+contract's stored records. Instance storage has one TTL shared by all its keys;
+persistent storage tracks the TTL of each key independently.
+
+| `DataKey` | Stored value | Storage | TTL bump | Writer entrypoints |
+| --- | --- | --- | --- | --- |
+| `Config` | `Config` (`admin`, `token`, `gateway`, `lease_count`, `paused`) | Instance | `bump_instance_ttl` via `load_config` and `store_config`; this extends the shared instance TTL | `init`, `set_gateway`, `set_paused`, `create_lease` |
+| `PendingAdmin` | `Address` | Instance | `bump_instance_ttl`; reads follow `load_config`, and writes bump the shared instance TTL | `propose_admin` (set); `accept_admin` (remove) |
+| `Service(String)` | `Service` | Persistent | `bump_persistent_ttl` on writes and successful `load_service` reads | `register_service`, `set_service_active`, `create_lease` |
+| `Lease(u64)` | `Lease` | Persistent | `bump_persistent_ttl` on writes and successful `load_lease` reads | `create_lease`, `use_call`, `revoke`, `settle` (`revoke_expired_lease` and `settle_many` delegate to these writers) |
+| `ConsumerLeases(Address)` | `u32` lease count | Persistent | `bump_persistent_ttl` when an existing count is read or when it is written | `create_lease` (append to the consumer index) |
+| `ConsumerLease(Address, u32)` | `u64` lease id at that position | Persistent | `bump_persistent_ttl` on successful reads and writes | `create_lease` (append to the consumer index) |
+
+### Why the TTL thresholds are 7 and 30 days
+
+The contract estimates one ledger at about five seconds:
+`DAY_IN_LEDGERS = 17,280` is therefore roughly one day. `MIN_TTL` is seven days
+(120,960 ledgers), and `EXTEND_TO` is thirty days (518,400 ledgers).
+`extend_ttl(MIN_TTL, EXTEND_TO)` renews an entry to the 30-day target only when
+its remaining lifetime falls below the 7-day threshold. Calling it above that
+threshold is a no-op, so frequently read records do not incur a TTL write on
+every request.
+
+Instance reads or writes extend the shared instance-storage lifetime. Persistent
+records are renewed separately: reading a lease does not renew its service or
+consumer-index entries. The contract bumps a persistent key after writing it
+and after a successful read through its load helper (or index read). Records
+that are not accessed before their TTL expires can still expire; the 30-day
+target is a rolling retention window, not permanent storage.
+
+### Storage compatibility risks
+
+Storage keys and value types are part of the deployed contract state. Removing
+or renaming a `DataKey` variant, changing its key arguments, or changing the
+stored type can leave existing records unreachable or undecodable. This can
+affect configuration and admin access, service and lease records, escrow
+settlement, or consumer lease history. The `upgrade` entrypoint replaces code
+without migrating storage: review every key and stored struct change, provide an
+explicit migration when needed, and test the new wasm against representative
+state from the previous version before upgrading.
 
 ## Attacker model
 

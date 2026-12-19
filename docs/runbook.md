@@ -843,7 +843,7 @@ After an upgrade:
 | `KEYLEASE_QUOTA_FLUSH_MS` | no | `10000` | Periodic commit interval |
 | `KEYLEASE_CACHE_TTL_MS` | no | `30000` | Lease-state cache; also bounds `Retry-After` (≤ 30 s) and RPC outage tolerance |
 | `KEYLEASE_MAX_BODY_BYTES` | no | `33554432` | 32 MiB; hard ceiling 1 GiB |
-| `KEYLEASE_TRUST_PROXY` | no | `false` | Required behind a load balancer for correct `x-forwarded-*` |
+| `KEYLEASE_TRUST_PROXY` | no | `false` | Required behind a load balancer for correct `x-forwarded-*`; use an explicit IP/CIDR list (§6.3) |
 | `KEYLEASE_MAX_INFLIGHT` | no | `1024` | Excess gets `503 overloaded`; `0` disables |
 | `KEYLEASE_FORWARD_AUTH` | no | `false` | Forward the caller's bearer token upstream |
 | `KEYLEASE_METRICS_ENABLED` | no | `false` | `/metrics` |

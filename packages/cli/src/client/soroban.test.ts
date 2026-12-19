@@ -1,4 +1,4 @@
-import { BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { Account, BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
@@ -167,7 +167,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 3) {
             const error = new Error('429 Too Many Requests');
-            (error as any).status = 429;
+            (error as Error & { status?: number; retryAfter?: number }).status = 429;
             throw error;
           }
           return {
@@ -201,12 +201,12 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts === 1) {
             const error = new Error('500 Internal Server Error');
-            (error as any).status = 500;
+            (error as Error & { status?: number; retryAfter?: number }).status = 500;
             throw error;
           }
           if (attempts === 2) {
             const error = new Error('503 Service Unavailable');
-            (error as any).status = 503;
+            (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
           return {
@@ -297,7 +297,7 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           const error = new Error('400 Bad Request');
-          (error as any).status = 400;
+          (error as Error & { status?: number; retryAfter?: number }).status = 400;
           throw error;
         },
       } as unknown as SorobanRpc;
@@ -321,8 +321,8 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 2) {
             const error = new Error('429 Too Many Requests');
-            (error as any).status = 429;
-            (error as any).retryAfter = 2;
+            (error as Error & { status?: number; retryAfter?: number }).status = 429;
+            (error as Error & { status?: number; retryAfter?: number }).retryAfter = 2;
             throw error;
           }
           return {
@@ -361,7 +361,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 8) {
             const error = new Error('503 Service Unavailable');
-            (error as any).status = 503;
+            (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
           return {
@@ -400,7 +400,7 @@ describe('getLeaseState', () => {
       const server = {
         simulateTransaction: async () => {
           const error = new Error('503 Service Unavailable');
-          (error as any).status = 503;
+          (error as Error & { status?: number; retryAfter?: number }).status = 503;
           throw error;
         },
       } as unknown as SorobanRpc;

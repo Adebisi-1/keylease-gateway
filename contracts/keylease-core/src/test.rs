@@ -125,24 +125,22 @@ fn init_is_one_time_and_exposes_config() {
 }
 
 #[test]
-fn version_matches_the_crate_version() {
-    let h = setup();
+fn version_matches_crate_version_and_is_semver_before_init() {
     assert_eq!(CONTRACT_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        h.client.version(),
-        String::from_str(&h.env, CONTRACT_VERSION)
-    );
-}
 
-#[test]
-fn version_is_readable_before_init() {
     let env = Env::default();
     let contract_id = env.register(KeyleaseCore, ());
     let client = KeyleaseCoreClient::new(&env, &contract_id);
     assert_eq!(
         client.version(),
-        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+        String::from_str(&env, CONTRACT_VERSION)
     );
+
+    let version_parts: std::vec::Vec<_> = CONTRACT_VERSION.split('.').collect();
+    assert_eq!(version_parts.len(), 3);
+    assert!(version_parts.iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }));
 }
 
 #[test]
@@ -1897,5 +1895,69 @@ mod upgrade {
         let err = client.try_upgrade(&new_hash).unwrap_err();
         assert_eq!(err.unwrap(), Error::NotInitialized);
         assert_eq!(client.version(), String::from_str(&env, CONTRACT_VERSION));
+    }
+
+    #[test]
+    fn get_leases_returns_empty_and_preserves_mixed_id_order() {
+        let h = setup();
+        register(&h);
+        assert_eq!(h.client.get_leases(&SVec::new(&h.env)), SVec::new(&h.env));
+
+        let first = h
+            .client
+            .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+        let second = h
+            .client
+            .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+        let result = h
+            .client
+            .get_leases(&soroban_sdk::vec![&h.env, second, first]);
+        let mut iter = result.iter();
+        assert_eq!(iter.next().unwrap().id, second);
+        assert_eq!(iter.next().unwrap().id, first);
+    }
+
+    #[test]
+    fn get_leases_returns_lease_not_found_for_a_missing_id() {
+        let h = setup();
+        register(&h);
+        let present = h
+            .client
+            .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+        let err = h
+            .client
+            .try_get_leases(&soroban_sdk::vec![&h.env, present, 999_999])
+            .unwrap_err();
+        assert_eq!(err.unwrap(), Error::LeaseNotFound);
+    }
+
+    #[test]
+    fn get_leases_rejects_batches_over_the_documented_limit() {
+        let h = setup();
+        let ids: SVec<u64> = (0..=crate::MAX_GET_LEASES_BATCH)
+            .fold(SVec::new(&h.env), |mut ids, id| {
+                ids.push_back(id as u64);
+                ids
+            });
+        let err = h.client.try_get_leases(&ids).unwrap_err();
+        assert_eq!(err.unwrap(), Error::BatchTooLarge);
+    }
+
+    #[test]
+    fn service_count_is_zero_then_tracks_unique_registrations_atomically() {
+        let h = setup();
+        assert_eq!(h.client.service_count(), 0);
+
+        h.client
+            .register_service(&h.provider, &String::from_str(&h.env, "weather-api"), &1_000);
+        assert_eq!(h.client.service_count(), 1);
+
+        h.client
+            .register_service(&h.provider, &String::from_str(&h.env, "maps-api"), &2_000);
+        assert_eq!(h.client.service_count(), 2);
+
+        h.client
+            .register_service(&h.provider, &String::from_str(&h.env, "weather-api"), &1_500);
+        assert_eq!(h.client.service_count(), 2);
     }
 }
