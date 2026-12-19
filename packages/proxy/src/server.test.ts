@@ -839,6 +839,7 @@ describe('proxy routing', () => {
     expect(res.body).toBe(decoded);
     expect(res.headers['content-encoding']).toBeUndefined();
     expect(res.headers['content-length']).toBeUndefined();
+    expect(Buffer.byteLength(res.body)).toBe(Buffer.byteLength(decoded));
     expect(res.headers['content-type']).toContain('application/json');
     await app.close();
   });
@@ -1746,6 +1747,7 @@ describe('access log sizes', () => {
       requestBytes: 5,
       responseBytes: Buffer.byteLength(res.body),
     });
+    expect(Buffer.byteLength(res.body)).toBeGreaterThan(0);
     expect(lines[0]?.['responseBytes']).toBeGreaterThan(0);
     expect(JSON.stringify(lines[0])).not.toContain('secret');
     await app.close();

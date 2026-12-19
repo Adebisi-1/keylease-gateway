@@ -91,8 +91,9 @@ export interface SessionStore {
 }
 
 export class SessionStoreError extends Error {
+  declare readonly code: 'missing' | 'corrupt' | 'unreadable' | 'locked';
   constructor(
-    readonly code: 'missing' | 'corrupt' | 'unreadable' | 'locked',
+    code: 'missing' | 'corrupt' | 'unreadable' | 'locked',
     path: string,
   ) {
     if (code === 'locked') {
@@ -110,6 +111,7 @@ export class SessionStoreError extends Error {
             : 'Check file permissions and try again.';
       super(`Cannot read session store at ${path}: ${code}. ${guidance}`);
     }
+    this.code = code;
     this.name = 'SessionStoreError';
   }
 }

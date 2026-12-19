@@ -428,8 +428,8 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       ensureNoPositionals(positionals);
       const dryRun = values['dry-run'] === true;
       const secret = optionalString(values, 'secret');
-      const duration = requireDuration(values);
       const calls = requirePositiveInt(values, 'calls');
+      const duration = requireDuration(values);
       if (calls > MAX_CALLS) {
         throw new CliError(`--calls cannot exceed ${MAX_CALLS}, got ${calls}`, 'invalid_option');
       }
@@ -438,6 +438,9 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           `--duration cannot exceed ${MAX_DURATION} seconds (365 days), got ${duration}`,
           'invalid_option',
         );
+      }
+      if (!dryRun && secret === undefined) {
+        throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
       }
       const args: AcquireArgs = {
         ...transactionArgs(values),
@@ -737,7 +740,7 @@ export async function run(
     : noopLogger;
   const json = hasJsonFlag(argv);
   const quiet = argv.includes('--quiet');
-  const io: CliIo = quiet ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
+  const io: CliIo = quiet && !json ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
 
   let invocation: Invocation;
   try {

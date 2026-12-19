@@ -428,7 +428,7 @@ export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void
 export function isCorsPreflight(
   request: Pick<FastifyRequest, 'method' | 'headers'>,
 ): boolean {
-  if (request.method !== 'OPTIONS') return false;
+  if (request.method !== 'OPTIONS' || !request.headers.origin?.trim()) return false;
   const requestedMethod = request.headers['access-control-request-method'];
   return typeof requestedMethod === 'string' && requestedMethod.trim().length > 0;
 }
