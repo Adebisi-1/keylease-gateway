@@ -228,7 +228,7 @@ jobs:
 
       - name: Install cosign
         if: env.DRY_RUN != 'true'
-        uses: sigstore/cosign-installer@v3.10.1
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign SHA256SUMS (keyless)
         if: env.DRY_RUN != 'true'
@@ -497,7 +497,7 @@ jobs:
 
       - name: Install cosign
         if: env.DRY_RUN != 'true'
-        uses: sigstore/cosign-installer@v3.10.1
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign published image
         if: env.DRY_RUN != 'true'
