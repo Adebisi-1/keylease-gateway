@@ -476,7 +476,7 @@ jobs:
 
       - name: Upload scan report
         if: always() && env.DRY_RUN != 'true'
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-proxy.sarif
           category: proxy-container
