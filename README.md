@@ -316,6 +316,19 @@ A negative percentage in the baseline column means slower throughput. Recalibrat
 
 ## CLI reference
 
+CLI invocations return the following process exit codes:
+
+| Exit code | Condition |
+| --- | --- |
+| `0` | Command completed successfully |
+| `1` | Command or runtime failure, including RPC failures, transaction failures, denials, and token verification failures |
+| `2` | Usage/configuration error, including unknown commands, missing or invalid options, and invalid `.keyleaserc.json` |
+| `130` | Execution interrupted by SIGINT (Ctrl+C) |
+
+The usage section in [CLI reference](#cli-reference) and `keylease help` list the
+supported commands and options. `--json` errors are written to stderr so stdout
+remains parseable; success JSON is written to stdout.
+
 | Command | Purpose |
 | --- | --- |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` is 60 seconds to 365 days |
@@ -697,7 +710,8 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `revoke_expired_lease(lease_id)` | consumer | Refunds unused calls on expired leases |
 | `settle(lease_id)` | – (permissionless) | After expiry/exhaustion: pays provider, refunds consumer |
 | `upgrade(new_wasm_hash)` | admin | Replace the contract wasm in place (same address, same storage); emits `contract_updated`. See [Upgrades](#upgrades) |
-| `get_lease(id)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy |
+| `get_lease(id)` · `get_leases(ids)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy. `get_leases` is capped at 50 IDs and preserves input order; a missing ID returns `LeaseNotFound` |
+| `service_count()` | – | Returns the number of distinct registered services, or zero before the first registration |
 | `get_consumer_leases(consumer, start, limit)` | – | One page (`Vec<u64>`) of the lease ids `consumer` created, oldest first. See [Consumer lease index](#consumer-lease-index) |
 | `list_provider_services(provider, start, limit)` | – | One page of service IDs owned by `provider`, oldest first. See [Provider service index](#provider-service-index) |
 | `version()` | – | Contract ABI version as a `String`, equal to the crate version in `Cargo.toml`; callable before `init` |

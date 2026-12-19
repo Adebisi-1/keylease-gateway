@@ -631,7 +631,7 @@ export async function acquireCommand(
   // claim names the service the on-chain lease was bought for.
   const token = mintSessionToken({
     leaseId: result.leaseId,
-    consumerSecret: secret,
+    consumerSecret: consumer.secret(),
     issuedAt,
     expiresAt,
     service: args.service,
@@ -826,4 +826,5 @@ export async function quoteCommand(
   io.out(`  price  : ${price} (token smallest units)`);
   io.out(`  amount : ${formatTokenAmount(price)}`);
   return 0;
+}
 }
