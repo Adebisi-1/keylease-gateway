@@ -24,6 +24,47 @@ export const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
   'content-length',
 ]);
 
+/** Response headers that are dropped instead of copied verbatim. */
+export const DROPPED_RESPONSE_HEADERS: ReadonlySet<string> = new Set(['content-encoding']);
+
+/** Browser CORS policy applied to preflight and forwarded responses. */
+export interface CorsOptions {
+  allowedOrigins?: string[];
+  allowedHeaders?: string[];
+  allowedMethods?: string[];
+  allowCredentials?: boolean;
+  maxAgeSeconds?: number;
+}
+
+export interface ResolvedCorsOptions {
+  allowedOrigins: string[];
+  allowedHeaders: string[];
+  allowedMethods: string[];
+  allowCredentials: boolean;
+  maxAgeSeconds: number;
+}
+
+export const DEFAULT_CORS_ALLOWED_HEADERS: readonly string[] = [
+  'authorization',
+  'content-type',
+  'x-request-id',
+];
+export const DEFAULT_CORS_ALLOWED_METHODS: readonly string[] = [
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'OPTIONS',
+];
+export const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
+export const CORS_EXPOSED_HEADERS: readonly string[] = [
+  'x-request-id',
+  'x-keylease-lease-id',
+  'x-keylease-calls-remaining',
+];
+
 export type CircuitState = 'closed' | 'open' | 'half-open';
 
 export interface CircuitBreakerOptions {
@@ -309,6 +350,7 @@ export function buildUpstreamHeaders(
     allowedHeaders?: ReadonlySet<string> | string[];
     forwardAuthorization?: boolean;
     forwardHeaders?: Iterable<string> | undefined;
+    allowedHeaders?: ReadonlySet<string> | string[];
   } = {},
 ): Record<string, string> {
   const extraHeaders = options.forwardHeaders
@@ -325,6 +367,7 @@ export function buildUpstreamHeaders(
     if (lower.startsWith('x-keylease-')) continue;
     // Forwarding metadata is rebuilt by the proxy from trusted values only.
     if (lower.startsWith('x-forwarded-')) continue;
+    if (allowlist !== undefined && !allowlist.has(lower)) continue;
     if (lower === 'authorization') {
       if (options.forwardAuthorization === true) {
         out[lower] = Array.isArray(value) ? value.join(', ') : value;
@@ -548,6 +591,15 @@ export function proxyClientErrorHandler(error: NodeJS.ErrnoException, socket: So
 export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   const { verifier, upstream } = options;
   const fetchImpl: typeof fetch = options.fetchImpl ?? globalThis.fetch;
+  const cors = normalizeCors(options.cors);
+  const forwardHeaders = options.forwardHeaders;
+  const circuitBreaker =
+    options.circuitBreaker ??
+    new CircuitBreaker({
+      threshold: options.circuitBreakerThreshold,
+      cooldownMs: options.circuitBreakerCooldownMs,
+      clock: options.clock,
+    });
   const forwardAuthorization = options.forwardAuthorization === true;
   const forwardHeaders = options.forwardHeaders;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;

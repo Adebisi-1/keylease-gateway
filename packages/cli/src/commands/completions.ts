@@ -43,6 +43,9 @@ export const VALUE_FLAGS: readonly string[] = [
   '--network',
   '--rpc',
   '--contract',
+  '--count',
+  '--fee',
+  '--timeout',
 ];
 
 export interface CompletionCommand {
@@ -62,7 +65,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'acquire',
     summary: 'Prepay a lease and mint a session bearer token',
-    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'env',
@@ -77,17 +80,27 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'revoke',
     summary: 'End a lease early and refund its unused calls',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'use-call',
+    summary: 'Commit served calls on chain as the registered gateway',
+    flags: ['--lease', '--count', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'whoami',
+    summary: 'Show resolved network, contract, consumer key and stored leases',
+    flags: ['--secret', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'release',
     summary: 'Release an expired lease to claim the consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'sessions',
@@ -240,6 +253,7 @@ function renderFish(): string {
 complete -c keylease -f
 complete -c keylease -s h -l help -d '${descriptionFor('--help')}'
 complete -c keylease -s V -l version -d '${descriptionFor('--version')}'
+complete -c keylease -l quiet -d '${descriptionFor('--quiet')}'
 ${subcommands}
 complete -c keylease -n '__fish_seen_subcommand_from completions' -x -a '${COMPLETION_SHELLS.join(' ')}'
 ${argCompletions}`;

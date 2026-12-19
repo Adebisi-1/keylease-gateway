@@ -34,6 +34,7 @@ export default defineConfig({
       // Explicitly exclude test fixtures and build artifacts
       exclude: [
         'src/**/*.test.ts',
+        'src/**/*.bench.ts',
         'dist/**',
       ],
       thresholds: {

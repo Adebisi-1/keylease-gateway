@@ -122,6 +122,7 @@ async function checkTokenOnChain(
     }
     const detail =
       error instanceof TokenVerificationError ? error.message : String(error);
+    io.err(`error: ${redactToken(args.token ?? '')}: ${detail}`);
     const checks: TokenChainChecks = {
       signature: { passed: false, detail: redactToken(detail) },
       expiry: { passed: false, detail: 'cannot evaluate an invalid token' },
@@ -223,7 +224,19 @@ function renderState(
 ): void {
   const pricePerCall = state.pricePaid / state.callsLimit;
   if (json) {
-    io.out(JSON.stringify({ ...state, pricePerCall }, null, 2));
+    io.out(
+      JSON.stringify(
+        {
+          ...state,
+          pricePerCall,
+          remainingCalls,
+          ...(networkName !== undefined ? { network: networkName } : {}),
+          ...(contractId !== undefined ? { contract_id: contractId } : {}),
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
   io.out(`Lease ${state.leaseId}`);
@@ -495,10 +508,12 @@ export async function statusCommand(
   const state = await createClient(args).getLeaseState(args.lease);
   
   // Resolve network name and truncated contract id
-  const networkName = deps.networkName ?? args.network ?? 'testnet';
-  const contractId = deps.contractId ?? args.contract;
-  const contractIdTruncated = contractId ? `${contractId.slice(0, 8)}...${contractId.slice(-8)}` : undefined;
-  
-  renderState(state, io, args.json, networkName, contractIdTruncated);
+  const networkName = 'networkName' in deps ? deps.networkName : (args.network ?? 'testnet');
+  const contractId = 'contractId' in deps ? deps.contractId : args.contract;
+  const contractIdTruncated = contractId
+    ? `${contractId.slice(0, 8)}...${contractId.slice(-9)}`
+    : undefined;
+
+  renderState(state, io, args.json, networkName, contractIdTruncated, Math.floor(now() / 1000));
   return 0;
 }

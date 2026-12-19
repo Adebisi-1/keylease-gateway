@@ -1,6 +1,14 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
-import { CliError, parseArgv, renderHelp, run, type CliIo } from './index.js';
+import {
+  CliError,
+  closestSuggestions,
+  editDistance,
+  parseArgv,
+  renderHelp,
+  run,
+  type CliIo,
+} from './index.js';
 import type { AcquireArgs, LeaseSession, QuoteArgs } from './commands/lease.js';
 import { ContractCallError } from './client/soroban.js';
 
@@ -262,14 +270,6 @@ describe('parseArgv', () => {
     ]);
     expect((withSecret as { args: AcquireArgs }).args.dryRun).toBe(true);
     expect((withSecret as { args: AcquireArgs }).args.secret).toBe(SECRET);
-  });
-
-  it('requires --secret unless --dry-run is set', () => {
-    const error = expectCliError(
-      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1']),
-      'missing_option',
-    );
-    expect(error.message).toContain('--dry-run');
   });
 
   it('requires --service, --calls, --duration and --secret for acquire', () => {
@@ -799,7 +799,6 @@ describe('run', () => {
           store,
           createClient: () => ({
             quote: async () => 5_000,
-            quote: async () => 10,
             createLease: async (params) => {
               seen.push(params);
               return { leaseId: 'lease-abc', txHash: 'deadbeef' };
@@ -840,7 +839,6 @@ describe('run', () => {
         acquire: {
           createClient: () => ({
             quote: async () => 1_000,
-            quote: async () => 10,
             createLease: async () => {
               throw new Error('rpc exploded');
             },

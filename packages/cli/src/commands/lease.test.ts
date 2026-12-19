@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -12,6 +12,8 @@ import {
   formatTokenAmount,
   mergeEnv,
   parseConsumerSecret,
+  resolveConsumerSecret,
+  quoteCommand,
   selectLease,
   quoteEnvValue,
   SessionStoreError,
@@ -209,7 +211,6 @@ describe('acquireCommand', () => {
         store,
         createClient: () => ({
           quote: async () => 7_000,
-          quote: async () => 0,
           createLease: async (params) => {
             calls.push({
               service: params.service,
@@ -359,7 +360,6 @@ describe('acquireCommand', () => {
         store: memoryStore(),
         createClient: () => ({
           quote: async () => 2_000,
-          quote: async () => 0,
           createLease: async () => ({ leaseId: 'lease-json', txHash: 'beef' }),
           getLeaseState: async () => ({
             leaseId: 'lease-json',
@@ -421,8 +421,8 @@ describe('acquireCommand', () => {
     );
 
     expect(sequence).toEqual(['quote', 'create']);
-    expect(store.sessions['weather-api']?.pricePaid).toBe(4_000);
-    expect(store.sessions['weather-api']?.pricePerCall).toBe(2_000);
+    expect(store.sessions['weather-api']?.[0]?.pricePaid).toBe(4_000);
+    expect(store.sessions['weather-api']?.[0]?.pricePerCall).toBe(2_000);
     expect(err.join('\n')).toContain('quoted 2000, but the lease escrowed 4000');
   });
 
@@ -949,7 +949,12 @@ describe('envCommand', () => {
     const { chmod } = await import('node:fs/promises');
     await chmod(target, 0o644);
 
-    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store })).toBe(0);
+    expect(
+      await envCommand({ service: 'weather-api', file: target, json: false }, io, {
+        store,
+        now: () => NOW_MS,
+      }),
+    ).toBe(0);
 
     const mode = (await stat(target)).mode & 0o777;
     expect(mode).toBe(0o600);
@@ -965,6 +970,7 @@ describe('envCommand', () => {
       io,
       {
         store,
+        now: () => NOW_MS,
         chmod: async () => {
           throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         },
@@ -1162,8 +1168,8 @@ describe('fileSessionStore', () => {
     });
 
     const reloaded = await fileSessionStore(dir).load();
-    expect(reloaded['weather-api']?.leaseId).toBe('lease-1');
-    expect(reloaded['weather-api']?.pricePaid).toBe(12_000);
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-1');
+    expect(reloaded['weather-api']?.[0]?.pricePaid).toBe(12_000);
   });
 
   it('continues to load legacy sessions without cost fields', async () => {
@@ -1186,11 +1192,9 @@ describe('fileSessionStore', () => {
       }),
     );
 
-    await expect(fileSessionStore(dir).load()).resolves.toMatchObject({
-      'weather-api': { leaseId: 'lease-old' },
-    });
-    expect(reloaded['weather-api']).toHaveLength(1);
-    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-1');
+    const legacy = await fileSessionStore(dir).load();
+    expect(legacy['weather-api']).toHaveLength(1);
+    expect(legacy['weather-api']?.[0]?.leaseId).toBe('lease-old');
   });
 
   it('migrates v1 format (single session) to v2 format (array)', async () => {
@@ -1494,5 +1498,104 @@ describe('quoteCommand', () => {
         }),
       }),
     ).rejects.toMatchObject({ name: 'ContractCallError', method: 'quote', code: 3 });
+  });
+});
+
+describe('env file targeting and idempotent writes', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-env-file-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function storeFor(leaseSession: LeaseSession) {
+    return memoryStore({ [leaseSession.service]: [leaseSession] });
+  }
+
+  it('creates missing parent directories for a custom --file path', async () => {
+    const target = join(dir, 'apps', 'web', '.env.local');
+    const { io } = captureIo();
+    const leaseSession = session();
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false },
+      io,
+      { store: storeFor(leaseSession), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    const written = await readFile(target, 'utf8');
+    expect(written).toContain('KEYLEASE_LEASE_ID=42');
+  });
+
+  it('rejects a directory as the target env path', async () => {
+    const target = join(dir, 'not-a-file');
+    await mkdir(target);
+    const leaseSession = session();
+    const { io } = captureIo();
+
+    await expect(
+      envCommand(
+        { service: leaseSession.service, file: target, json: false },
+        io,
+        { store: storeFor(leaseSession), now: () => NOW_MS },
+      ),
+    ).rejects.toThrow(/is a directory/);
+  });
+
+  it('skips writing and prints unchanged when content already matches', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    const entries = envEntriesFor(leaseSession);
+    const existing = mergeEnv('EXISTING=value\n', entries);
+    await writeFile(target, existing, { mode: 0o600 });
+    const before = (await stat(target)).mtimeMs;
+    const write = vi.fn(async (path: string, contents: string) => {
+      await writeFile(path, contents);
+    });
+    const chmod = vi.fn(async () => undefined);
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false },
+      io,
+      {
+        store: storeFor(leaseSession),
+        now: () => NOW_MS,
+        writeFile: write,
+        chmod,
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(write).not.toHaveBeenCalled();
+    expect(chmod).toHaveBeenCalled();
+    expect((await stat(target)).mtimeMs).toBe(before);
+    expect(out.join('\n')).toContain('unchanged');
+  });
+
+  it('keeps the permission check active and suppresses the note when quiet', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    await writeFile(target, mergeEnv('', envEntriesFor(leaseSession)), { mode: 0o600 });
+    const chmod = vi.fn(async () => undefined);
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false, quiet: true },
+      io,
+      {
+        store: storeFor(leaseSession),
+        now: () => NOW_MS,
+        chmod,
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(chmod).toHaveBeenCalled();
+    expect(out).toEqual([]);
   });
 });
