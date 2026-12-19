@@ -5,7 +5,7 @@
 [![Node](https://img.shields.io/badge/node-20%20%7C%2022%20%7C%2024-brightgreen.svg)](https://nodejs.org)
 [![pnpm](https://img.shields.io/badge/pnpm-12-orange.svg)](https://pnpm.io)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178c6.svg)](https://www.typescriptlang.org/)
-[![Soroban](https://img.shields.io/badge/Soroban-soroban--sdk%2029-8A2BE2.svg)](https://soroban.stellar.org)
+[![Soroban](https://img.shields.io/badge/Soroban-soroban--sdk%2030-8A2BE2.svg)](https://soroban.stellar.org)
 [![Stellar Testnet](https://img.shields.io/badge/Stellar-Testnet-08B5E5.svg)](https://stellar.expert/explorer/testnet/contract/CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC)
 
 <!-- Recording placeholder: replace with the hosted ~2-minute testnet demo. -->
@@ -25,7 +25,7 @@ Everything the system depends on is Soroban:
 | [`@keylease/proxy`](./packages/proxy) | Verifies session tokens offline, reads lease state by **simulating** `get_lease`, streams responses, and commits served calls with `use_call` |
 
 ```
-contracts/keylease-core  →  Soroban contract (Rust, soroban-sdk 29)
+contracts/keylease-core  →  Soroban contract (Rust, soroban-sdk 30)
 packages/cli             →  @keylease/cli     acquire / env / status / sessions / settle / revoke
 packages/proxy           →  @keylease/proxy   lease-verifying reverse proxy
 ```
@@ -203,31 +203,86 @@ sequenceDiagram
 <!-- Generated from scripts/demo/quickstart.sh; placeholder until the GIF is recorded. -->
 ![Animated KeyLease quickstart](./docs/media/quickstart.gif)
 
-```bash
-pnpm install
-pnpm build
+Use Bash, Node ≥20.11 and the repository's pinned pnpm. Start in the repository
+root with a **funded testnet consumer account**; get test XLM from
+[Friendbot](https://friendbot.stellar.org/). The address below comes from
+[`deployments.json`](./deployments.json). Never paste a real seed into this
+README, a terminal recording, or a command argument. `read -s` hides the prompt
+and `--secret -` reads the seed from stdin. Leave shell tracing (`set -x`) off.
 
-# The contract is already deployed on testnet:
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+repo_root="$PWD"
+export KEYLEASE_NETWORK=testnet
+export KEYLEASE_RPC_URL=https://soroban-testnet.stellar.org
 export KEYLEASE_CONTRACT_ID=CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC
 
-# 1. inspect the demo lease created at deploy time (25 prepaid calls)
-node packages/cli/dist/index.js status --lease 1
+# Secret placeholder: <FUNDED_TESTNET_CONSUMER_SECRET>; enter it at the prompt.
+read -rsp 'Funded testnet consumer seed: ' consumer_seed; printf '\n'
+demo_dir=$(mktemp -d)
+chmod 700 "$demo_dir"
+# Keep the bearer token out of stdout; session/env files stay in this private dir.
+(cd "$demo_dir" && printf '%s\n' "$consumer_seed" | \
+  node "$repo_root/packages/cli/dist/index.js" acquire \
+    --service weather-api --calls 25 --duration 3600 --secret - --quiet)
+unset consumer_seed
+(cd "$demo_dir" && node "$repo_root/packages/cli/dist/index.js" env \
+  --service weather-api --file "$demo_dir/session.env")
+# Expected: Wrote 7 keys to <temporary directory>/session.env
+set -a
+source "$demo_dir/session.env"
+set +a
+node packages/cli/dist/index.js status --lease "$KEYLEASE_LEASE_ID"
+# Expected shape (ids, amounts and dates vary):
+# Lease <id>
+#   network    : testnet
+#   service    : weather-api
+#   calls      : 0/25
+#   remaining  : 25
 
-# 2. prepay your own lease (needs a funded testnet account + XLM)
-node packages/cli/dist/index.js acquire \
-  --service weather-api --calls 25 --duration 3600 --secret "$STELLAR_SECRET"
+# A local protected API makes the example reproducible without a third party.
+node scripts/demo/upstream.mjs 8081 &
+upstream_pid=$!
+# This one-request, one-process demo intentionally uses local quota only.
+# Production needs the registered gateway seed from your secret manager:
+# KEYLEASE_GATEWAY_SECRET=<REGISTERED_TESTNET_GATEWAY_SECRET>
+unset KEYLEASE_GATEWAY_SECRET
+export KEYLEASE_UPSTREAM_URL=http://127.0.0.1:8081
+export HOST=127.0.0.1 PORT=8080
+node packages/proxy/dist/index.js > "$demo_dir/proxy.log" 2>&1 &
+proxy_pid=$!
+for attempt in {1..30}; do
+  if curl --fail --silent http://127.0.0.1:8080/healthz >/dev/null; then break; fi
+  sleep 1
+done
+curl --fail-with-body --include \
+  -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" \
+  http://127.0.0.1:8080/v1/weather
+# Expected: HTTP/1.1 200 OK
+# x-keylease-lease-id: <your new lease id>
+# x-keylease-calls-remaining: 24
+# {"demo":"weather-api","path":"/v1/weather"}
 
-# 3. write the session keys for shell/CI use
-node packages/cli/dist/index.js env --service weather-api
+kill "$proxy_pid" "$upstream_pid"
+unset KEYLEASE_SESSION_TOKEN
+# The prepaid lease remains on testnet; after expiry use settle, or revoke it
+# with the consumer's signer. Remove the private local demo files when done:
+rm -rf -- "$demo_dir"
+```
 
-# 4. run the proxy in front of the protected API
-export KEYLEASE_UPSTREAM_URL=https://api.example.com
-export KEYLEASE_GATEWAY_SECRET="$KEYLEASE_GATEWAY_SECRET"   # registered gateway
-node packages/proxy/dist/index.js
+This demo does not commit served calls on chain. Do not use its local-only
+configuration for production, restarts, or multiple replicas. For a registered
+gateway, inject `KEYLEASE_GATEWAY_SECRET` from the secret manager and follow
+[quota reconciliation](#quota-batching-and-on-chain-reconciliation) and the
+[two-replica guide](./docs/runbook.md#two-proxy-replicas-and-global-quota).
+The checked-in source and the existing testnet deployment have different ABI
+versions; see [error compatibility](./docs/contract-error-coverage.md#deployment-compatibility).
 
-## Run the proxy container
+### Run the proxy container
 
-Published proxy images are available from GHCR for every `v*` release:
+Published proxy images are available from GHCR for `v*` releases. This uses the
+same local-only quota mode unless the registered gateway secret is injected:
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -237,6 +292,7 @@ docker run --rm -p 8080:8080 \
   ghcr.io/keylease-security/keylease-gateway/proxy:v0.1.0
 ```
 
+The container listens on port `8080`; `GET /healthz` is its liveness check.
 The container listens on port `8080` and exposes `GET /healthz` for
 readiness checks. Set `KEYLEASE_GATEWAY_SECRET` only on instances that should
 commit batched `use_call` quota updates on chain.
@@ -356,9 +412,7 @@ remains parseable; success JSON is written to stdout.
 | `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status; `--json` uses the versioned `{ schemaVersion: 1, sessions: [...] }` envelope |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
-| `keylease sessions --remove <id> [--remove <id> ...] [--json]` | Removes the given lease IDs from the local session store across all services, whether active or expired. IDs can be repeated or comma-separated; the command reports whether each ID existed |
-| `keylease services [list] [--start <n>] [--limit <n>] [--json]` | Calls `list_services` and prints each service ID, active flag and price per call. `--start` defaults to `0`; `--limit` is 1 to 50 (default `50`) |
-| `keylease set-service-active --service <id> --active true\|false --secret <key> [--json]` | Calls `set_service_active` as the provider account to pause (`false`) or resume (`true`) a service |
+| `keylease doctor [--network <name>] [--rpc <url>] [--contract <id>] [--json]` | Checks config resolution and session-store health offline; when a network setting is explicitly configured, also checks Soroban RPC reachability and contract existence. Exits 1 if any check fails |
 | `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |
 | `keylease revoke --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Revokes multiple leases and refunds unused calls |
 | `keylease help` · `keylease --version` | Help / version |
@@ -392,6 +446,17 @@ RPC method with its duration, and every transaction-polling attempt. stdout is
 unchanged, so `--json` output stays parseable. Secret seeds are never logged,
 session tokens are redacted, and RPC URLs are reduced to their origin so API
 keys in the path or query string are not printed.
+
+#### Diagnostics with `keylease doctor`
+
+`keylease doctor` prints one `PASS`/`FAIL` line per check and exits `1` if any
+check fails. Offline checks (`config` resolution and session-store health)
+always run. Network checks (`rpc` reachability and `contract` existence) are
+added only when a network setting is explicitly configured through a flag,
+`KEYLEASE_*` environment variable, or `.keyleaserc.json`.
+
+With `--json`, the command writes `{ "checks": [{ "name": "config", "ok": true,
+"detail": "…" }] }` to stdout and still uses exit code `1` on a failed check.
 
 #### Error responses with `--json`
 
@@ -783,8 +848,8 @@ without ever printing the seed. Stored sessions are listed with their expiry.
 
 ## Contract reference
 
-`contracts/keylease-core` is a Soroban contract (`soroban-sdk` 29, built for
-`wasm32v1-none`, 24,107-byte optimized wasm, enforced against a 25 KiB CI
+`contracts/keylease-core` is a Soroban contract (`soroban-sdk` 30, built for
+`wasm32v1-none`, 25,514-byte optimized wasm, enforced against a 25 KiB CI
 budget).
 
 ### Wasm Size Budget
@@ -792,7 +857,7 @@ budget).
 To keep deployment fees low and ensure execution fits safely within Soroban resource limits, CI enforces a hard budget on the compiled contract artifact (`target/wasm32v1-none/release/keylease_core.wasm`):
 
 - **Maximum Allowed Size**: 25 KiB (25,600 bytes)
-- **Current Size**: 24,107 bytes with Stellar CLI 28.1.0 and the Soroban SDK 29.0.1.
+- **Current Size**: 25,514 bytes with Stellar CLI 30.0.1 and the Soroban SDK 30.0.0.
 - **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 25 KiB. The budget was raised to accommodate the provider service index and keep a small margin for build variation.
 - **Explicit Override**: For exceptional additions that justify exceeding the budget, applying the `wasm-size-override` label to the pull request with a documented explanation bypasses the size check.
 
@@ -999,15 +1064,25 @@ checks locally:
 
 | Code | Variant | Meaning |
 | --- | --- | --- |
-| 1 | `AlreadyInitialized` | `init` ran more than once |
-| 2 | `NotInitialized` | `init` has not been called yet |
+| 1 | `AlreadyInitialized` | init ran more than once |
+| 2 | `NotInitialized` | init has not run |
 | 3 | `UnknownService` | Service id was never registered |
 | 4 | `ServiceInactive` | Service paused by its provider |
-| 5 | `LeaseNotFound` | No lease with that id (proxy → `403 lease_not_found`) |
+| 5 | `LeaseNotFound` | No lease with that id |
 | 6 | `LeaseInactive` | Lease revoked or settled |
-| 7 | `LeaseExpired` | Lease past `expires_at` |
-| 8 | `LeaseNotSettleable` | `settle` before expiry/exhaustion |
+| 7 | `LeaseExpired` | Lease past expires_at |
+| 8 | `LeaseNotSettleable` | settle before expiry/exhaustion |
 | 9 | `AlreadySettled` | Escrow already paid out |
+| 10 | `InvalidCalls` | Zero or out-of-range calls |
+| 11 | `InvalidDuration` | Zero or out-of-range lifetime |
+| 12 | `InvalidPrice` | Non-positive service price |
+| 13 | `InvalidAmount` | Amount multiplication overflow |
+| 14 | `Unauthorized` | Service ownership or admin handover validation failed |
+| 15 | `InvalidConsumer` | Consumer is the contract itself |
+| 16 | `BatchTooLarge` | More than 50 leases in a settlement batch |
+| 17 | `InvalidService` | Empty, invalid or overlong service id |
+| 18 | `SameAdminAndGateway` | Identical admin and gateway at init |
+| 19 | `Paused` | New leases blocked by emergency pause |
 | 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation |
 | 14 | `Unauthorized` | Caller does not own the service it tried to change (`register_service`, `set_service_active`), or no admin handover is pending |
 | 9 | `AlreadySettled` | Escrow already paid out; also rejects `extend_lease` |
@@ -1018,10 +1093,11 @@ checks locally:
 | 18 | `SameAdminAndGateway` | `init` or `set_gateway` was given the admin's address as gateway |
 | 19 | `Paused` | `create_lease` while the admin has paused new leases |
 
-`extend_lease` reuses the existing typed errors rather than adding a variant:
-code 5 for an unknown lease, 6 for an inactive lease, 7 for an expired lease and
-9 for a settled one. Full raising entry points are in
-[docs/troubleshooting.md](./docs/troubleshooting.md#contract-errors-errorcontract-n).
+The source contract is **0.4.0**. Existing codes 1–16 retain their values;
+17–19 complete variants referenced by the merged source. The existing testnet
+WASM exposes only 1–14. This change does not redeploy it. See the
+[complete trigger and CLI mapping matrix](./docs/contract-error-coverage.md)
+for executable coverage, compatibility and the separate host-auth error path.
 
 Escrow invariant: the contract only ever pays out `price_paid` once per lease,
 split as `used/total` to the provider and `price_paid - payable` to the consumer.
@@ -1060,11 +1136,15 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS` | no | `30000` | Circuit breaker cooldown in milliseconds before probing upstream recovery (half-open state) |
 | `KEYLEASE_FORWARD_AUTH` | no | `false` | Forward the caller's bearer token upstream |
 | `KEYLEASE_FORWARD_HEADERS` | no | (empty) | Comma-separated additional request header names to forward upstream beyond the default allowlist |
-| `KEYLEASE_METRICS_ENABLED` | no | `false` | Expose Prometheus metrics on `/metrics` |
+| `KEYLEASE_METRICS_ENABLED` | no | `false` | Expose Prometheus metrics on `/metrics`; see [Proxy reference](docs/proxy-reference.md#prometheus-metrics) |
 | `KEYLEASE_SHUTDOWN_TIMEOUT_MS` | no | `10000` | Graceful shutdown drain timeout in milliseconds |
 | `PORT` / `HOST` | no | `8080` / `0.0.0.0` | Listen address |
 
 The on-chain quota sink tracks at most 10,000 distinct leases in its pending batch by default. It flushes pending calls early when that bound is reached.
+
+Metrics are disabled by default. Enabling `KEYLEASE_METRICS_ENABLED=true` exposes
+the Prometheus endpoint documented in [docs/proxy-reference.md](./docs/proxy-reference.md),
+including every metric name, label and histogram bucket plus a scrape example.
 
 ### Responses
 

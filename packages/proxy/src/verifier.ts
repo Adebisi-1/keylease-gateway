@@ -198,7 +198,10 @@ export class LeaseVerifier {
           ok: false,
           status: 401,
           reason: expired ? 'token_expired' : 'invalid_token',
-          message: error.message,
+          message:
+            error.code === 'token_not_yet_valid'
+              ? 'session token issued-at is in the future beyond allowed clock skew'
+              : error.message,
         };
       }
       throw error;

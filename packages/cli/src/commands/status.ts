@@ -515,10 +515,10 @@ export async function statusCommand(
   const state = await provider.getLeaseState(args.lease);
   
   // Resolve network name and truncated contract id
-  const networkName = 'networkName' in deps ? deps.networkName : (args.network ?? 'testnet');
-  const contractId = 'contractId' in deps ? deps.contractId : args.contract;
+  const networkName = deps.networkName ?? args.network ?? 'testnet';
+  const contractId = deps.contractId ?? args.contract;
   const contractIdTruncated = contractId
-    ? `${contractId.slice(0, 8)}...${contractId.slice(-9)}`
+    ? `${contractId.slice(0, 8)}...${contractId.slice(-8)}`
     : undefined;
 
   renderState(state, io, args.json, networkName, contractIdTruncated, Math.floor(now() / 1000));
