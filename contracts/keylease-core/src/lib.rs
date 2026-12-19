@@ -19,8 +19,8 @@
 //! Amounts are in the token's smallest unit (stroops for the native SAC).
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
-    ContractExecutable, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, token, Address, BytesN,
+    ContractExecutable, Env, IntoVal, Map, Symbol, Val, Vec,
 };
 
 /// Contract ABI version burned into the wasm. Taken from `Cargo.toml` at
@@ -174,46 +174,6 @@ pub enum DataKey {
     ConsumerLease(Address, u32),
 }
 
-mod events {
-    use soroban_sdk::{Address, Env, Symbol};
-
-    /// First field of every payload emitted here, so indexers can tell
-    /// payload layouts apart.
-    pub const SCHEMA_VERSION: u32 = 1;
-
-    pub fn emit_admin_proposed(env: &Env, admin: &Address, pending: &Address) {
-        env.events().publish(
-            (
-                Symbol::new(env, "admin_proposed"),
-                admin.clone(),
-                pending.clone(),
-            ),
-            (SCHEMA_VERSION, env.ledger().timestamp()),
-        );
-    }
-
-    pub fn emit_admin_changed(env: &Env, new_admin: &Address) {
-        env.events().publish(
-            (Symbol::new(env, "admin_changed"), new_admin.clone()),
-            (SCHEMA_VERSION, env.ledger().timestamp()),
-        );
-    }
-}
-
-/// Published by `upgrade`: topics `(contract_updated, admin)`, data a map
-/// `{ new_wasm_hash, previous_version }`. `previous_version` is the
-/// `CONTRACT_VERSION` of the code that ran the upgrade, so an indexer can
-/// tell which version it was indexing before the swap; the new version is
-/// `version()` on the new code.
-#[contractevent(topics = ["contract_updated"], data_format = "map")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContractUpdated {
-    #[topic]
-    pub admin: Address,
-    pub new_wasm_hash: BytesN<32>,
-    pub previous_version: soroban_sdk::String,
-}
-
 /// Split escrow between consumed and unused calls.
 ///
 /// The payout is rounded down toward the provider, so the unused refund receives
@@ -301,17 +261,8 @@ pub fn validate_service_id(service: &soroban_sdk::String) -> Result<(), Error> {
     let mut buf = [0u8; MAX_SERVICE_LEN as usize];
     let slice = &mut buf[..len as usize];
     service.copy_into_slice(slice);
-    // Whitespace rule: reject whitespace-only ids and any leading/trailing
-    // whitespace instead of trimming.
-    if slice.iter().all(|b| b.is_ascii_whitespace())
-        || slice[0].is_ascii_whitespace()
-        || slice[slice.len() - 1].is_ascii_whitespace()
-    {
-        return Err(Error::InvalidService);
-    }
     for &b in slice.iter() {
-        let is_allowed = matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.');
-        if !is_allowed {
+        if !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.') {
             return Err(Error::InvalidService);
         }
     }
@@ -496,7 +447,10 @@ impl KeyleaseCore {
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         bump_instance_ttl(&env);
-        events::emit_admin_proposed(&env, &config.admin, &new_admin);
+        env.events().publish(
+            (Symbol::new(&env, "admin_proposed"), config.admin, new_admin),
+            (1u32, env.ledger().timestamp()),
+        );
         Ok(())
     }
 
@@ -514,7 +468,10 @@ impl KeyleaseCore {
         config.admin = pending.clone();
         env.storage().instance().remove(&DataKey::PendingAdmin);
         store_config(&env, &config);
-        events::emit_admin_changed(&env, &pending);
+        env.events().publish(
+            (Symbol::new(&env, "admin_changed"), pending),
+            (1u32, env.ledger().timestamp()),
+        );
         Ok(())
     }
 
@@ -537,12 +494,17 @@ impl KeyleaseCore {
         config.admin.require_auth();
         env.deployer()
             .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
-        ContractUpdated {
-            admin: config.admin,
-            new_wasm_hash,
-            previous_version: soroban_sdk::String::from_str(&env, CONTRACT_VERSION),
-        }
-        .publish(&env);
+        let mut data: Map<Symbol, Val> = Map::new(&env);
+        data.set(
+            Symbol::new(&env, "new_wasm_hash"),
+            new_wasm_hash.into_val(&env),
+        );
+        data.set(
+            Symbol::new(&env, "previous_version"),
+            soroban_sdk::String::from_str(&env, CONTRACT_VERSION).into_val(&env),
+        );
+        env.events()
+            .publish((Symbol::new(&env, "contract_updated"), config.admin), data);
         Ok(())
     }
 
@@ -690,7 +652,10 @@ impl KeyleaseCore {
         let contract_address = env.current_contract_address();
         token::Client::new(&env, &config.token).transfer(&consumer, &contract_address, &amount);
 
-        let id = config.lease_count + 1;
+        let id = config
+            .lease_count
+            .checked_add(1)
+            .ok_or(Error::InvalidAmount)?;
         config.lease_count = id;
         store_config(&env, &config);
 
