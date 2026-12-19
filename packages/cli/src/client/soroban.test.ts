@@ -1,4 +1,4 @@
-import { BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { BASE_FEE, Keypair, nativeToScVal, type Transaction } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
@@ -8,7 +8,6 @@ import {
   parseLeaseId,
   parseLeaseState,
   encodeLeaseState,
-  type Transaction,
   validateRpcUrl,
   validateServiceId,
   type LeaseState,
@@ -167,6 +166,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 3) {
             const error = new Error('429 Too Many Requests');
+            (error as Error & { status: number }).status = 429;
             (error as Error & { status?: number; retryAfter?: number }).status = 429;
             throw error;
           }
@@ -201,11 +201,13 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts === 1) {
             const error = new Error('500 Internal Server Error');
+            (error as Error & { status: number }).status = 500;
             (error as Error & { status?: number; retryAfter?: number }).status = 500;
             throw error;
           }
           if (attempts === 2) {
             const error = new Error('503 Service Unavailable');
+            (error as Error & { status: number }).status = 503;
             (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
@@ -297,6 +299,7 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           const error = new Error('400 Bad Request');
+          (error as Error & { status: number }).status = 400;
           (error as Error & { status?: number; retryAfter?: number }).status = 400;
           throw error;
         },
@@ -321,6 +324,8 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 2) {
             const error = new Error('429 Too Many Requests');
+            (error as Error & { status: number }).status = 429;
+            (error as Error & { retryAfter: number }).retryAfter = 2;
             (error as Error & { status?: number; retryAfter?: number }).status = 429;
             (error as Error & { status?: number; retryAfter?: number }).retryAfter = 2;
             throw error;
@@ -361,6 +366,7 @@ describe('getLeaseState', () => {
           attempts += 1;
           if (attempts < 8) {
             const error = new Error('503 Service Unavailable');
+            (error as Error & { status: number }).status = 503;
             (error as Error & { status?: number; retryAfter?: number }).status = 503;
             throw error;
           }
@@ -400,6 +406,7 @@ describe('getLeaseState', () => {
       const server = {
         simulateTransaction: async () => {
           const error = new Error('503 Service Unavailable');
+          (error as Error & { status: number }).status = 503;
           (error as Error & { status?: number; retryAfter?: number }).status = 503;
           throw error;
         },
@@ -460,7 +467,6 @@ describe('transaction envelope options', () => {
     }
   });
 });
-
 describe('mapContractError', () => {
   it('maps error code 1 (AlreadyInitialized)', () => {
     const msg = mapContractError(1);

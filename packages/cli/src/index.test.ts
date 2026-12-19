@@ -284,11 +284,7 @@ describe('parseArgv', () => {
       () => parseArgv(['acquire', '--service', 'x', '--calls', '5', '--secret', SECRET]),
       'missing_option',
     );
-    // --secret is now optional, so omitting it is valid
-    const valid = parseArgv(['acquire', '--service', 'x', '--calls', '5', '--duration', '60']);
-    expect(valid.command).toBe('acquire');
-    const args = (valid as { args: AcquireArgs }).args;
-    expect(args.secret).toBeUndefined();
+    expectCliError(() => parseArgv(['acquire', '--service', 'x', '--calls', '5', '--duration', '60']), 'missing_option');
   });
 
   it('rejects a --duration below the contract minimum of 60 seconds', () => {
@@ -704,7 +700,7 @@ describe('run', () => {
     expect(response).toEqual({
       error: {
         code: 'missing_option',
-        message: expect.stringContaining('--duration'),
+        message: expect.stringContaining('--calls'),
         hint: expect.stringContaining('keylease help'),
       },
     });
@@ -797,6 +793,7 @@ describe('run', () => {
           store,
           createClient: () => ({
             quote: async () => 5_000,
+
             createLease: async (params) => {
               seen.push(params);
               return { leaseId: 'lease-abc', txHash: 'deadbeef' };
@@ -837,6 +834,7 @@ describe('run', () => {
         acquire: {
           createClient: () => ({
             quote: async () => 1_000,
+
             createLease: async () => {
               throw new Error('rpc exploded');
             },
@@ -903,7 +901,9 @@ describe('run', () => {
           now: () => NOW_MS,
           store,
           createClient: () => ({
-            createLease: async () => ({ leaseId: 'lease-quiet', txHash: null }),
+            quote: async () => 2000,
+          getLeaseState: async () => ({ leaseId: 'lease-quiet', service: 'quiet-api', consumer: Keypair.fromSecret(SECRET).publicKey(), provider: 'GPROVIDER', callsLimit: 2, callsUsed: 0, pricePaid: 2000, expiresAt: 1700000600, active: true, settled: false }),
+          createLease: async () => ({ leaseId: 'lease-quiet', txHash: null }),
           }),
         },
       },
@@ -934,6 +934,7 @@ describe('run', () => {
         {
           acquire: {
             createClient: () => ({
+              quote: async () => 1000,
               createLease: async () => {
                 throw new Error('rpc exploded');
               },

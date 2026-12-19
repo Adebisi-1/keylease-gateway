@@ -91,10 +91,11 @@ export interface SessionStore {
 }
 
 export class SessionStoreError extends Error {
-  readonly code: 'missing' | 'corrupt' | 'unreadable' | 'locked';
-
-  constructor(code: 'missing' | 'corrupt' | 'unreadable' | 'locked', path: string) {
-    let message: string;
+  declare readonly code: 'missing' | 'corrupt' | 'unreadable' | 'locked';
+  constructor(
+    code: 'missing' | 'corrupt' | 'unreadable' | 'locked',
+    path: string,
+  ) {
     if (code === 'locked') {
       message =
         `Cannot write session store at ${path}: locked. Another keylease process holds ` +
@@ -109,7 +110,6 @@ export class SessionStoreError extends Error {
             : 'Check file permissions and try again.';
       message = `Cannot read session store at ${path}: ${code}. ${guidance}`;
     }
-    super(message);
     this.code = code;
     this.name = 'SessionStoreError';
   }

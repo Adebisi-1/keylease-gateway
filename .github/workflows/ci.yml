@@ -417,7 +417,7 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --manifest-path contracts/keylease-core/Cargo.toml --all-targets -- -D warnings
 
-      # soroban-sdk 30 requires a matching stellar-cli to produce a deployable wasm
+      # soroban-sdk 30 requires stellar-cli 30+ to produce a deployable wasm
       - name: Install stellar-cli
         run: |
           curl -sSL \
