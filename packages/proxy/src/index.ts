@@ -17,6 +17,9 @@
  *   KEYLEASE_CACHE_TTL_MS    lease-state cache TTL (default: 30000)
  *   KEYLEASE_UPSTREAM_TIMEOUT_MS per-request upstream timeout in ms; 0 disables
  *                            (default: 15000)
+ *   KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS
+ *                            upstream response header deadline in ms; 0 disables
+ *                            (default: 15000)
  *   KEYLEASE_MAX_BODY_BYTES  maximum request body size in bytes (default: 33554432)
  *   KEYLEASE_KEEP_ALIVE_TIMEOUT_MS inbound socket keep-alive window (default: 72000)
  *   KEYLEASE_REQUEST_TIMEOUT_MS    deadline to receive a whole request (default: 300000);
@@ -42,7 +45,7 @@ import { SorobanClient } from '@keylease/cli/soroban';
 import {
   buildProxyServer,
   DEFAULT_MAX_IN_FLIGHT,
-  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
   drainProxyServer,
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
@@ -63,6 +66,7 @@ export interface ProxyEnv {
   KEYLEASE_QUOTA_FLUSH_MS?: string | undefined;
   KEYLEASE_CACHE_TTL_MS?: string | undefined;
   KEYLEASE_UPSTREAM_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS?: string | undefined;
   KEYLEASE_TRUST_PROXY?: string | undefined;
   KEYLEASE_FORWARD_AUTH?: string | undefined;
   KEYLEASE_FORWARD_HEADERS?: string | undefined;
@@ -93,6 +97,8 @@ export interface ResolvedConfig {
   cacheTtlMs: number;
   /** Per-request upstream timeout in milliseconds; 0 disables it. */
   requestTimeoutMs: number;
+  /** Upstream response header deadline in milliseconds; 0 disables it. */
+  responseHeaderTimeoutMs: number;
   forwardAuthorization: boolean;
   forwardHeaders: string[];
   trustProxy: boolean | number | string[];
@@ -129,9 +135,6 @@ export const MAX_REQUEST_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 export const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
 export const MAX_CORS_MAX_AGE_SECONDS = 86_400; // 24 hours
 
-const CORS_ORIGIN_WILDCARD = '*';
-const CORS_HEADER_TOKEN = /^[!#$%&'*+.^_`|~0-9a-z-]+$/;
-
 /**
  * Parses an integer environment value, rejecting non-integers, values below
  * `min` and values above `max` so configuration mistakes fail at startup.
@@ -158,6 +161,15 @@ function nonNegativeInt(raw: string | undefined, fallback: number, name: string)
   const value = raw.trim() === '' ? Number.NaN : Number(raw);
   if (!Number.isInteger(value) || value < 0) {
     throw new ProxyConfigError(`${name} "${raw}" must be a non-negative integer (0 disables it)`);
+  }
+  return value;
+}
+
+function positiveInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new ProxyConfigError(`${name} "${raw}" must be a positive integer`);
   }
   return value;
 }
@@ -255,6 +267,11 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
       DEFAULT_REQUEST_TIMEOUT_MS,
       'KEYLEASE_UPSTREAM_TIMEOUT_MS',
     ),
+    responseHeaderTimeoutMs: nonNegativeInt(
+      env.KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS,
+      DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
+      'KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS',
+    ),
     forwardAuthorization: env.KEYLEASE_FORWARD_AUTH === 'true',
     forwardHeaders: parseForwardHeaders(env.KEYLEASE_FORWARD_HEADERS),
     trustProxy: parseTrustProxy(env.KEYLEASE_TRUST_PROXY),
@@ -294,6 +311,7 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     port: config.port,
     cacheTtlMs: config.cacheTtlMs,
     requestTimeoutMs: config.requestTimeoutMs,
+    responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
     forwardAuthorization: config.forwardAuthorization,
     forwardHeaders: config.forwardHeaders,
     trustProxy: config.trustProxy,
@@ -424,6 +442,7 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     trustProxy: config.trustProxy,
     metricsEnabled: config.metricsEnabled,
     requestTimeoutMs: config.requestTimeoutMs,
+    responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
     maxBodyBytes: config.maxBodyBytes,
     maxInFlight: config.maxInFlight,
     circuitBreakerThreshold: config.circuitBreakerThreshold,
