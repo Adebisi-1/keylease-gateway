@@ -188,7 +188,7 @@ describe('LeaseVerifier token verification', () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.message).toContain('future');
+      expect(result.message).toContain('not valid yet');
     }
     expect(provider.getLeaseState).not.toHaveBeenCalled();
     expect(cache.size).toBe(0);
