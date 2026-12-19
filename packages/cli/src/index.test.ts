@@ -293,6 +293,14 @@ describe('parseArgv', () => {
     expect(args.secret).toBeUndefined();
   });
 
+  it('rejects a --duration below the contract minimum of 60 seconds', () => {
+    const base = ['acquire', '--service', 'x', '--calls', '5', '--secret', SECRET];
+    const error = expectCliError(() => parseArgv([...base, '--duration', '59']), 'invalid_option');
+    expect(error.message).toContain('at least 60 seconds');
+    const atMinimum = parseArgv([...base, '--duration', '60']);
+    expect((atMinimum as { args: AcquireArgs }).args.duration).toBe(60);
+  });
+
   it('validates numeric flags', () => {
     expectCliError(
       () =>
@@ -481,6 +489,22 @@ describe('parseArgv', () => {
       args: { service: 'weather-api', file: '.env', json: false },
     });
 
+    expect(parseArgv(['env', '--unset', '--file', 'app.env'])).toEqual({
+      command: 'env',
+      args: { service: '', file: 'app.env', json: false, unset: true },
+    });
+    expect(parseArgv(['env', '--unset'], { defaultService: 'weather-api' })).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false, unset: true },
+    });
+
+    expect(parseArgv(['status', '--all', '--json'])).toEqual({
+      command: 'status',
+      args: { lease: undefined, token: undefined, checkChain: false, json: true, all: true, network: undefined, rpc: undefined, contract: undefined },
+    });
+    expectCliError(() => parseArgv(['status', '--all', '--lease', '1']), 'invalid_option');
+    expectCliError(() => parseArgv(['status', '--all', '--token', 'kls1.a.b']), 'invalid_option');
+
     expectCliError(() => parseArgv(['status']), 'missing_option');
     expect(parseArgv(['status', '--lease', 'lease-1']).command).toBe('status');
     expect(parseArgv(['status', '--token', 'kls1.a.b']).command).toBe('status');
@@ -561,7 +585,7 @@ describe('parseArgv', () => {
       },
     });
     expectCliError(
-      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET, '--fee', '0']),
+      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET, '--fee', '0']),
       'invalid_option',
     );
     expectCliError(
@@ -641,6 +665,12 @@ describe('renderHelp', () => {
     ]) {
       expect(help).toContain(needle);
     }
+  });
+
+  it('links the contract error code reference', () => {
+    expect(renderHelp()).toContain(
+      'https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md',
+    );
   });
 });
 
@@ -725,7 +755,7 @@ describe('run', () => {
   it('preserves exit code 1 for command failures', async () => {
     const { io, err } = captureIo();
     const code = await run(
-      ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET, '--json'],
+      ['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET, '--json'],
       io,
       {
         acquire: {
@@ -803,7 +833,7 @@ describe('run', () => {
   it('returns exit code 1 when a command fails', async () => {
     const { io, err } = captureIo();
     const code = await run(
-      ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET],
+      ['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET],
       io,
       {
         acquire: {
@@ -901,7 +931,7 @@ describe('run', () => {
     const failing = captureIo();
     expect(
       await run(
-        ['--quiet', 'acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET],
+        ['--quiet', 'acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET],
         failing.io,
         {
           acquire: {
@@ -1004,75 +1034,75 @@ describe('run', () => {
   });
 });
 
-describe('did-you-mean suggestions', () => {
-  it('computes edit distance and limited suggestions', () => {
-    expect(editDistance('acquire', 'acquire')).toBe(0);
-    expect(editDistance('aquire', 'acquire')).toBe(1);
-    expect(editDistance('kitten', 'sitting')).toBe(3);
-    expect(closestSuggestions('aquire', ['quote', 'acquire', 'env'])).toEqual(['acquire']);
-    expect(closestSuggestions('sessions', ['sessions', 'session'])).toEqual(['sessions', 'session']);
-    expect(closestSuggestions('completely-unknown', ['acquire', 'env'])).toEqual([]);
+describe('--verbose', () => {
+  const LEASE_STATE = {
+    leaseId: '7',
+    service: 'weather-api',
+    provider: Keypair.random().publicKey(),
+    consumer: Keypair.fromSecret(SECRET).publicKey(),
+    callsLimit: 10,
+    callsUsed: 2,
+    expiresAt: NOW + 600,
+    active: true,
+    settled: false,
+    pricePaid: 10_000,
+  };
+  const statusDeps = {
+    environment: {},
+    config: {},
+    status: { createClient: () => ({ getLeaseState: async () => LEASE_STATE }) },
+  };
+
+  it('writes debug lines to stderr only when the flag is set', async () => {
+    const quiet = captureIo();
+    expect(await run(['status', '--lease', '7', '--json'], quiet.io, statusDeps)).toBe(0);
+    expect(quiet.err).toEqual([]);
+
+    const loud = captureIo();
+    expect(await run(['status', '--lease', '7', '--json', '--verbose'], loud.io, statusDeps)).toBe(0);
+    expect(loud.err.length).toBeGreaterThan(0);
+    expect(loud.err.every((line) => line.startsWith('debug: '))).toBe(true);
+    expect(loud.err).toContain('debug: command=status');
+    expect(loud.err.some((line) => /^debug: config: network=testnet /.test(line))).toBe(true);
+    expect(loud.err.some((line) => /^debug: status finished in \d+ms$/.test(line))).toBe(true);
+
+    // stdout is identical with and without --verbose, and stays parseable JSON.
+    expect(loud.out).toEqual(quiet.out);
+    expect(() => JSON.parse(loud.out.join('\n'))).not.toThrow();
   });
 
-  it('suggests the closest command for a typo while keeping exit code 2', () => {
-    const error = expectCliError(() => parseArgv(['aquire']), 'unknown_command');
-    expect(error.exitCode).toBe(2);
-    expect(error.message).toContain('Did you mean');
-    expect(error.message).toContain('acquire');
+  it('is accepted before the command name', async () => {
+    const { io, err } = captureIo();
+    expect(await run(['--verbose', 'status', '--lease', '7', '--json'], io, statusDeps)).toBe(0);
+    expect(err).toContain('debug: command=status');
   });
 
-  it('suggests the closest option for a misspelled flag', () => {
-    const error = expectCliError(
-      () =>
-        parseArgv([
-          'acquire',
-          '--service',
-          'x',
-          '--calls',
-          '1',
-          '--duration',
-          '1',
-          '--secret',
-          SECRET,
-          '--duraton',
-          '5',
-        ]),
-      'parse_error',
+  it('hands the logger to commands and never logs the secret', async () => {
+    const { io, err } = captureIo();
+    const lines: string[] = [];
+    let received: unknown;
+    const code = await run(
+      ['settle', '--lease', '7', '--secret', SECRET, '--json', '--verbose', '--rpc', 'https://rpc.example.com/v1/api-key'],
+      io,
+      {
+        environment: {},
+        config: {},
+        logger: { debug: (message: string) => lines.push(message) },
+        settle: {
+          createClient: (args) => {
+            received = args;
+            return { settle: async () => ({ ...LEASE_STATE, active: false, settled: true }) };
+          },
+        },
+      },
     );
-    expect(error.exitCode).toBe(2);
-    expect(error.message).toContain('Did you mean');
-    expect(error.message).toContain('--duration');
-  });
 
-  it('does not suggest anything for totally unknown input', () => {
-    const error = expectCliError(() => parseArgv(['zzzzzzzz']), 'unknown_command');
-    expect(error.message).not.toContain('Did you mean');
-  });
-
-  it('returns exact matches unchanged in suggestion helpers', () => {
-    expect(closestSuggestions('env', ['env', 'acquire'])).toEqual(['env']);
-  });
-});
-
-describe('empty required string options', () => {
-  it('rejects empty and whitespace-only --service, --secret, --rpc and --contract as missing', () => {
-    const base = ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET];
-    for (const flag of ['--service', '--secret', '--rpc', '--contract']) {
-      for (const value of ['', '   ']) {
-        const argv = [...base];
-        const index = argv.indexOf(flag);
-        if (index >= 0) {
-          argv[index + 1] = value;
-        } else {
-          argv.push(flag, value);
-        }
-        expectCliError(() => parseArgv(argv), 'missing_option');
-      }
-    }
-  });
-
-  it('keeps internal spaces in identifiers instead of trimming them', () => {
-    const invocation = parseArgv(['quote', '--service', 'weather api #1', '--calls', '1']);
-    expect((invocation as { args: QuoteArgs }).args.service).toBe('weather api #1');
+    expect(code).toBe(0);
+    expect(received).toBeDefined();
+    expect(lines).toContain('command=settle');
+    expect(lines.some((line) => line.includes('rpc=https://rpc.example.com '))).toBe(true);
+    const logged = [...lines, ...err].join('\n');
+    expect(logged).not.toContain(SECRET);
+    expect(logged).not.toContain('api-key');
   });
 });

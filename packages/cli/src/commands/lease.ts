@@ -6,6 +6,7 @@ import { mintSessionToken } from '../token.js';
 import { SorobanClient, type CreateLeaseResult } from '../client/soroban.js';
 import { CliError } from '../errors.js';
 import type { CliIo } from '../index.js';
+import type { Logger } from '../logger.js';
 
 /**
  * Where acquired leases are remembered so `keylease env` can find them.
@@ -55,7 +56,8 @@ export interface EnvArgs {
   file: string;
   json: boolean;
   lease?: string;
-  quiet?: boolean;
+  /** Remove the KeyLease-managed keys from `file` instead of writing them. */
+  unset?: boolean;
 }
 
 export interface QuoteArgs extends NetworkArgs {
@@ -187,6 +189,8 @@ export interface AcquireDeps {
   store?: SessionStore;
   now?: () => number;
   readSecretFromStdin?: () => Promise<string>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
 export interface EnvDeps {
@@ -199,6 +203,8 @@ export interface EnvDeps {
 
 export interface QuoteDeps {
   createClient?: (args: QuoteArgs) => Pick<SorobanClient, 'quote'>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
 }
 
 function isLeaseSession(value: unknown): value is LeaseSession {
@@ -475,12 +481,12 @@ export function parseConsumerSecret(secret: string): Keypair {
   }
 }
 
-function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'> {
+function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  }, undefined, { fee: args.fee, timeout: args.timeout });
+  }, undefined, { fee: args.fee, timeout: args.timeout, logger });
 }
 
 /**
@@ -593,10 +599,19 @@ export async function acquireCommand(
   io: CliIo,
   deps: AcquireDeps = {},
 ): Promise<number> {
-  const createClient = deps.createClient ?? defaultCreateClient;
+  const createClient = deps.createClient ?? ((a: AcquireArgs) => defaultCreateClient(a, deps.logger));
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
   const client = createClient(args);
+  const quotedPricePaid = await client.quote(args.service, args.calls);
+  if (
+    !Number.isSafeInteger(quotedPricePaid) ||
+    quotedPricePaid <= 0 ||
+    quotedPricePaid % args.calls !== 0
+  ) {
+    throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
+  }
+  const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
 
   if (args.dryRun) {
     const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
@@ -659,7 +674,7 @@ export async function acquireCommand(
   // claim names the service the on-chain lease was bought for.
   const token = mintSessionToken({
     leaseId: result.leaseId,
-    consumerSecret: secret,
+    consumerSecret: consumer.secret(),
     issuedAt,
     expiresAt,
     service: args.service,
@@ -695,6 +710,79 @@ export function envEntriesFor(session: LeaseSession): Record<string, string> {
     KEYLEASE_ISSUED_AT: String(session.issuedAt),
     KEYLEASE_EXPIRES_AT: String(session.expiresAt),
   };
+}
+
+/** Every key `keylease env` manages; `keylease env --unset` removes exactly these. */
+export const ENV_MANAGED_KEYS: readonly string[] = [
+  'KEYLEASE_SERVICE',
+  'KEYLEASE_LEASE_ID',
+  'KEYLEASE_CONSUMER',
+  'KEYLEASE_SESSION_TOKEN',
+  'KEYLEASE_CALLS_LIMIT',
+  'KEYLEASE_ISSUED_AT',
+  'KEYLEASE_EXPIRES_AT',
+];
+
+/**
+ * Removes assignments of `keys` from `.env` text, with or without an `export`
+ * prefix. Comments, blank lines, line endings and every other variable are kept
+ * verbatim. Returns the new text and the keys removed (each listed once).
+ */
+export function unsetEnv(
+  existing: string,
+  keys: readonly string[] = ENV_MANAGED_KEYS,
+): { text: string; removed: string[] } {
+  if (existing.length === 0) return { text: existing, removed: [] };
+  const managed = new Set(keys);
+  const removed = new Set<string>();
+  const kept = existing.split('\n').filter((line) => {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+    const key = match?.[1];
+    if (key === undefined || !managed.has(key)) return true;
+    removed.add(key);
+    return false;
+  });
+  return { text: kept.join('\n'), removed: [...removed] };
+}
+
+function isMissingFileError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+/** `keylease env --unset [--file .env]`: strips the managed keys from `file`. */
+async function unsetEnvCommand(
+  args: EnvArgs,
+  io: CliIo,
+  read: (path: string) => Promise<string>,
+  write: (path: string, contents: string) => Promise<void>,
+): Promise<number> {
+  let existing: string;
+  try {
+    existing = await read(args.file);
+  } catch (error) {
+    if (!isMissingFileError(error)) throw error;
+    existing = '';
+  }
+
+  const { text, removed } = unsetEnv(existing);
+  // Only rewrite when something changed, so a missing file is never created.
+  if (removed.length > 0) {
+    await write(args.file, text);
+  }
+
+  if (args.json) {
+    io.out(JSON.stringify({ file: args.file, removed }, null, 2));
+  } else if (removed.length === 0) {
+    io.out(`No KeyLease keys found in ${args.file}`);
+  } else {
+    io.out(`Removed ${removed.length} keys from ${args.file}`);
+    io.out(`  ${removed.join(', ')}`);
+  }
+  return 0;
 }
 
 /** Values made only of shell-safe characters are written without quotes. */
@@ -756,6 +844,9 @@ export function mergeEnv(existing: string, entries: Record<string, string>): str
  * Writes the temporary session keys of a previously acquired lease into a local
  * `.env` file so shell tooling can pick them up. Selects the newest unexpired lease
  * by default, or explicit lease via --lease.
+ *
+ * With `--unset`, removes the KeyLease-managed keys from `file` instead
+ * (see {@link unsetEnv}); a missing file is not an error and is not created.
  */
 export async function envCommand(
   args: EnvArgs,
@@ -766,6 +857,10 @@ export async function envCommand(
   const read = deps.readFile ?? ((path: string) => readFile(path, 'utf8'));
   const write =
     deps.writeFile ?? ((path: string, contents: string) => writeFile(path, contents, { mode: 0o600 }));
+  if (args.unset) {
+    return unsetEnvCommand(args, io, read, write);
+  }
+
   const now = deps.now ?? (() => Date.now());
   const currentSeconds = Math.floor(now() > 1e11 ? now() / 1000 : now());
 
@@ -834,12 +929,12 @@ export function formatTokenAmount(smallestUnits: number): string {
   return `${rendered === '' ? '0' : rendered} XLM`;
 }
 
-function defaultQuoteClient(args: QuoteArgs): Pick<SorobanClient, 'quote'> {
+function defaultQuoteClient(args: QuoteArgs, logger?: Logger): Pick<SorobanClient, 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  });
+  }, undefined, { logger });
 }
 
 /**
@@ -853,7 +948,7 @@ export async function quoteCommand(
   io: CliIo,
   deps: QuoteDeps = {},
 ): Promise<number> {
-  const createClient = deps.createClient ?? defaultQuoteClient;
+  const createClient = deps.createClient ?? ((a: QuoteArgs) => defaultQuoteClient(a, deps.logger));
   const price = await createClient(args).quote(args.service, args.calls);
 
   if (args.json) {
@@ -871,4 +966,5 @@ export async function quoteCommand(
   io.out(`  price  : ${price} (token smallest units)`);
   io.out(`  amount : ${formatTokenAmount(price)}`);
   return 0;
+}
 }

@@ -5,6 +5,7 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireCommand,
+  ENV_MANAGED_KEYS,
   envCommand,
   envEntriesFor,
   fileSessionStore,
@@ -16,6 +17,7 @@ import {
   selectLease,
   quoteEnvValue,
   SessionStoreError,
+  unsetEnv,
   type LeaseSession,
 } from './lease.js';
 import { ContractCallError } from '../client/soroban.js';
@@ -1015,6 +1017,126 @@ describe('envCommand', () => {
     expect(code).toBe(1);
     expect(err.join('\n')).toContain('no valid lease found');
     expect(err.join('\n')).toContain('requested lease lease-nonexistent not found');
+  });
+
+  describe('--unset', () => {
+    it('removes KeyLease keys and keeps comments, blanks and other variables', async () => {
+      const target = join(dir, 'custom.env');
+      await writeFile(
+        target,
+        [
+          '# app config',
+          'DATABASE_URL=postgres://localhost/db',
+          '',
+          'KEYLEASE_SERVICE=weather-api',
+          'export KEYLEASE_LEASE_ID=lease-xyz',
+          'KEYLEASE_SESSION_TOKEN=kls1.abc.def',
+          'KEYLEASE_NETWORK=testnet',
+          '# trailing comment',
+          '',
+        ].join('\n'),
+      );
+      const { io, out } = captureIo();
+
+      const code = await envCommand(
+        { service: '', file: target, json: false, unset: true },
+        io,
+        // The session store must not be consulted when unsetting.
+        { store: { load: async () => { throw new Error('store read'); }, save: async () => {} } as never },
+      );
+
+      expect(code).toBe(0);
+      expect(await readFile(target, 'utf8')).toBe(
+        [
+          '# app config',
+          'DATABASE_URL=postgres://localhost/db',
+          '',
+          'KEYLEASE_NETWORK=testnet',
+          '# trailing comment',
+          '',
+        ].join('\n'),
+      );
+      expect(out.join('\n')).toContain(`Removed 3 keys from ${target}`);
+    });
+
+    it('leaves an empty file untouched', async () => {
+      const target = join(dir, '.env');
+      await writeFile(target, '');
+      const { io, out } = captureIo();
+
+      const code = await envCommand({ service: '', file: target, json: false, unset: true }, io);
+
+      expect(code).toBe(0);
+      expect(await readFile(target, 'utf8')).toBe('');
+      expect(out.join('\n')).toContain('No KeyLease keys found');
+    });
+
+    it('succeeds without creating a missing file', async () => {
+      const target = join(dir, 'missing.env');
+      const { io, out } = captureIo();
+
+      const code = await envCommand({ service: '', file: target, json: true, unset: true }, io);
+
+      expect(code).toBe(0);
+      expect(JSON.parse(out.join('\n'))).toEqual({ file: target, removed: [] });
+      await expect(readFile(target, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('reports the removed keys as JSON', async () => {
+      const target = join(dir, '.env');
+      await writeFile(target, 'KEYLEASE_EXPIRES_AT=200\nKEYLEASE_EXPIRES_AT=300\nKEEP=1\n');
+      const { io, out } = captureIo();
+
+      const code = await envCommand({ service: '', file: target, json: true, unset: true }, io);
+
+      expect(code).toBe(0);
+      expect(JSON.parse(out.join('\n'))).toEqual({ file: target, removed: ['KEYLEASE_EXPIRES_AT'] });
+      expect(await readFile(target, 'utf8')).toBe('KEEP=1\n');
+    });
+  });
+});
+
+describe('unsetEnv', () => {
+  it('manages exactly the keys that envEntriesFor writes', () => {
+    const session: LeaseSession = {
+      service: 's',
+      leaseId: 'l',
+      consumer: 'c',
+      token: 't',
+      callsLimit: 1,
+      issuedAt: 1,
+      expiresAt: 2,
+      txHash: null,
+      network: 'testnet',
+    };
+    expect([...ENV_MANAGED_KEYS].sort()).toEqual(Object.keys(envEntriesFor(session)).sort());
+  });
+
+  it('removes every managed key whatever the export prefix or spacing', () => {
+    const input = [
+      'KEYLEASE_SERVICE=a',
+      'export KEYLEASE_LEASE_ID=b',
+      '  export   KEYLEASE_CONSUMER = c',
+      'KEYLEASE_SESSION_TOKEN="kls1.x"',
+      'KEYLEASE_CALLS_LIMIT=1',
+      'KEYLEASE_ISSUED_AT=2',
+      'KEYLEASE_EXPIRES_AT=3',
+    ].join('\n');
+    const { text, removed } = unsetEnv(input);
+    expect(text).toBe('');
+    expect(removed).toEqual([...ENV_MANAGED_KEYS]);
+  });
+
+  it('keeps lookalike keys, commented-out keys and CRLF line endings', () => {
+    const input = 'KEYLEASE_SERVICE_URL=x\r\n# KEYLEASE_SERVICE=y\r\nKEYLEASE_SERVICE=z\r\nOTHER=1\r\n';
+    expect(unsetEnv(input)).toEqual({
+      text: 'KEYLEASE_SERVICE_URL=x\r\n# KEYLEASE_SERVICE=y\r\nOTHER=1\r\n',
+      removed: ['KEYLEASE_SERVICE'],
+    });
+  });
+
+  it('returns empty input unchanged', () => {
+    expect(unsetEnv('')).toEqual({ text: '', removed: [] });
   });
 });
 
