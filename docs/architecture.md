@@ -217,9 +217,45 @@ intended asset (the native SAC in the shipped deployment).
 ### Upstream API (untrusted response source)
 
 The upstream is only reached after verification succeeds. Its response status,
-headers and body are relayed to the client mostly as-is (hop-by-hop headers are
+status message, headers and body are relayed to the client mostly as-is (hop-by-hop headers are
 dropped, `set-cookie` is preserved, `x-keylease-*` is set by the proxy). The
 proxy is not a content filter or a trust boundary for upstream data.
+
+## Proxy verification cache and revocation latency
+
+The proxy verifies the bearer token offline, then resolves lease state from Soroban RPC
+through `LeaseVerifier` (`packages/proxy/src/verifier.ts`). Caching keeps the hot path
+from issuing one RPC read per request, but it also defines the worst-case stale window
+for revocation and quota changes.
+
+### Cached outcomes and TTLs
+
+| Outcome | Cache | Key | TTL | Stored value | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Lease state found (`get_lease` success) | `cache` (`TtlCache<LeaseState>`) | `leaseId` or `serviceId:leaseId` when service binding is configured | `min(KEYLEASE_CACHE_TTL_MS, lease.expiresAt*1000 - now)` (default base 30s). Non-positive TTL is not cached. | `LeaseState` | A hit avoids RPC. The cache is LRU+TTL (`maxEntries`, default 1000) and is also invalidated when a local counter is evicted after quota flush. |
+| Lease missing (`LeaseNotFoundError`) | `denialCache` (`TtlCache<true>`) | same as above | `min(KEYLEASE_CACHE_TTL_MS, 5000)` | sentinel `true` | Prevents unknown-lease RPC burn. The cached denial is rethrown as `lease_not_found` (403). |
+| Token invalid/expired/future-iat/lifetime-too-long | none | n/a | n/a | n/a | Rejected before RPC/cache lookup. Future `iat` beyond skew is denied and never cached. |
+| Lease inactive/expired/quota exhausted/service or consumer mismatch | none | n/a | n/a | n/a | These are computed from the resolved lease state (which may itself be cached) and current clock/counters. |
+| RPC/transient verification error | none | n/a | n/a | n/a | Verifier fails closed with `verification_unavailable` (503) and does not cache transient errors. |
+
+### Single-flight coalescing, cancellation, and error handling
+
+- **Single-flight:** concurrent cache misses for the same key share one in-flight promise (`inFlight` map). Only the first miss increments `rpcCalls` and calls `provider.getLeaseState()`.
+- **Success path:** on success the lease is stored in `cache` using the expiry-capped TTL, then the in-flight entry is removed in `finally`.
+- **Missing lease:** `LeaseNotFoundError` is stored in `denialCache` (short TTL) and then rethrown; callers map it to `403 lease_not_found`.
+- **Transient RPC errors:** non-`LeaseNotFoundError` failures mark the verifier as RPC-down for readiness, are **not** cached, the in-flight entry is removed in `finally`, and the error propagates. The request handler returns `503 verification_unavailable` with `Retry-After`.
+- **Cancellation/abandonment:** there is no explicit abort signal for the RPC read. If callers stop awaiting, the shared in-flight promise still settles; its `finally` block still clears `inFlight`, so no stale lock remains. A resolved value may still populate cache; an error is not cached.
+
+### Worst-case stale window after revocation
+
+Revocation is observed only when the proxy resolves fresh lease state. After a lease is revoked on chain:
+
+1. **Fresh read:** the next request sees `active=false` and is denied (`403 lease_inactive`).
+2. **Cached state hit:** requests continue using cached `LeaseState` until the cache entry expires or is invalidated. Worst case is near `min(KEYLEASE_CACHE_TTL_MS, time until lease.expiresAt, remaining cache TTL)`. With the default 30s TTL, revocation can be enforced up to ~30 seconds late (plus RPC/read timing).
+3. **Cached missing-lease denial:** a missing-lease denial can be stale for up to `min(KEYLEASE_CACHE_TTL_MS, 5000)` (default 5s).
+4. **Local counters / multi-instance:** local call counters are process-local. A restarted or second proxy may admit calls until it sees on-chain `calls_used` from a fresh RPC read; on-chain quota commits are batched/asynchronous and therefore also eventually consistent.
+
+The proxy is therefore **not** a hard real-time revocation barrier; it is a low-latency verifier with bounded staleness.
 
 ## Assets
 

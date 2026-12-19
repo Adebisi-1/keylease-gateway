@@ -55,6 +55,7 @@ export interface EnvArgs {
   service: string;
   file: string;
   json: boolean;
+  quiet?: boolean | undefined;
   lease?: string;
   /** Remove the KeyLease-managed keys from `file` instead of writing them. */
   unset?: boolean;
@@ -187,14 +188,16 @@ async function writeAtomic(path: string, contents: string): Promise<void> {
 }
 
 export interface AcquireDeps {
-  createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease'> &
-    Partial<Pick<SorobanClient, 'quote' | 'getLeaseState'>>;
+  createClient?: (args: AcquireArgs) => AcquireClient;
   store?: SessionStore;
   now?: () => number;
   readSecretFromStdin?: () => Promise<string>;
   /** `--verbose` diagnostics for the default Soroban client. */
   logger?: Logger;
 }
+
+type AcquireClient = Pick<SorobanClient, 'createLease'> &
+  Partial<Pick<SorobanClient, 'quote' | 'getLeaseState'>>;
 
 export interface EnvDeps {
   store?: SessionStore;
@@ -484,10 +487,7 @@ export function parseConsumerSecret(secret: string): Keypair {
   }
 }
 
-function defaultCreateClient(
-  args: AcquireArgs,
-  logger?: Logger,
-): Pick<SorobanClient, 'createLease' | 'quote'> {
+function defaultCreateClient(args: AcquireArgs, logger?: Logger): AcquireClient {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
@@ -611,10 +611,14 @@ export async function acquireCommand(
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
   const client = createClient(args);
+
   if (args.dryRun) {
     const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
     if (!client.quote) throw new Error('contract client does not support quote');
     const price = await client.quote(args.service, args.calls);
+    if (!Number.isSafeInteger(price) || price <= 0) {
+      throw new Error(`contract returned an invalid lease quote: ${price}`);
+    }
     const expiresAt = Math.floor(now() / 1000) + args.duration;
     renderDryRunOutput(
       {
@@ -639,9 +643,7 @@ export async function acquireCommand(
   const quotedPricePaid = client.quote ? await client.quote(args.service, args.calls) : undefined;
   if (
     quotedPricePaid !== undefined &&
-    (!Number.isSafeInteger(quotedPricePaid) ||
-      quotedPricePaid <= 0 ||
-      quotedPricePaid % args.calls !== 0)
+    (!Number.isSafeInteger(quotedPricePaid) || quotedPricePaid <= 0)
   ) {
     throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
   }

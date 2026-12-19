@@ -221,14 +221,14 @@ function renderState(
   json: boolean,
   networkName?: string,
   contractId?: string,
-  now: number = Math.floor(Date.now() / 1000),
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): void {
-  const pricePerCall = state.callsLimit === 0 ? 0 : state.pricePaid / state.callsLimit;
-  const expired = state.expiresAt <= now;
+  const pricePerCall = state.pricePaid / state.callsLimit;
   const remainingCalls =
-    state.active && !state.settled && !expired
+    state.active && !state.settled && state.expiresAt > nowSeconds
       ? Math.max(0, state.callsLimit - state.callsUsed)
       : 0;
+  const expired = state.expiresAt <= nowSeconds;
   if (json) {
     io.out(
       JSON.stringify(

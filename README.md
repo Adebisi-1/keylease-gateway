@@ -79,6 +79,10 @@ The sequence of these steps, the trust boundaries between client, proxy,
 RPC, contract and SAC token, and the attacker model are documented in
 **[docs/architecture.md](./docs/architecture.md)**.
 
+For proxy operator details on verification caching (cached outcomes/TTLs,
+single-flight/error behavior, and revocation staleness window), see
+**[Proxy verification cache and revocation latency](./docs/architecture.md#proxy-verification-cache-and-revocation-latency)**.
+
 ### Why it is shaped this way
 
 - **Access is prepaid on chain.** `create_lease` is not a registry write: it

@@ -1,8 +1,9 @@
 extern crate std;
 
 use crate::{
-    calculate_payout, Error, KeyleaseCore, KeyleaseCoreClient, Lease, CONTRACT_VERSION,
-    MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_LEASE_DURATION, MIN_SERVICE_LEN,
+    calculate_payout, validate_service_id, Error, KeyleaseCore, KeyleaseCoreClient, Lease,
+    CONTRACT_VERSION, MAX_LEASE_DURATION, MAX_PRICE_PER_CALL, MAX_SERVICE_LEN, MIN_LEASE_DURATION,
+    MIN_SERVICE_LEN,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -131,16 +132,13 @@ fn version_matches_crate_version_and_is_semver_before_init() {
     let env = Env::default();
     let contract_id = env.register(KeyleaseCore, ());
     let client = KeyleaseCoreClient::new(&env, &contract_id);
-    assert_eq!(
-        client.version(),
-        String::from_str(&env, CONTRACT_VERSION)
-    );
+    assert_eq!(client.version(), String::from_str(&env, CONTRACT_VERSION));
 
     let version_parts: std::vec::Vec<_> = CONTRACT_VERSION.split('.').collect();
     assert_eq!(version_parts.len(), 3);
-    assert!(version_parts.iter().all(|part| {
-        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-    }));
+    assert!(version_parts
+        .iter()
+        .all(|part| { !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) }));
 }
 
 #[test]
@@ -202,13 +200,7 @@ fn register_service_validates_service_id_length_and_charset() {
 
     // Whitespace: spaces-only, leading, trailing, and internal whitespace are
     // all rejected instead of being trimmed.
-    for invalid in &[
-        "   ",
-        " hello",
-        "trailing ",
-        "hello world",
-        " \t ",
-    ] {
+    for invalid in &["   ", " hello", "trailing ", "hello world", " \t "] {
         let s = String::from_str(&h.env, invalid);
         let err = h
             .client
@@ -219,9 +211,7 @@ fn register_service_validates_service_id_length_and_charset() {
 
     // Valid id with an internal dash is stored exactly as given.
     let dashed = String::from_str(&h.env, "weather-api");
-    let stored = h
-        .client
-        .register_service(&h.provider, &dashed, &100);
+    let stored = h.client.register_service(&h.provider, &dashed, &100);
     assert_eq!(stored.service, dashed);
     assert_eq!(h.client.get_service(&dashed).service, dashed);
 
@@ -1934,8 +1924,8 @@ mod upgrade {
     #[test]
     fn get_leases_rejects_batches_over_the_documented_limit() {
         let h = setup();
-        let ids: SVec<u64> = (0..=crate::MAX_GET_LEASES_BATCH)
-            .fold(SVec::new(&h.env), |mut ids, id| {
+        let ids: SVec<u64> =
+            (0..=crate::MAX_GET_LEASES_BATCH).fold(SVec::new(&h.env), |mut ids, id| {
                 ids.push_back(id as u64);
                 ids
             });
@@ -1948,16 +1938,22 @@ mod upgrade {
         let h = setup();
         assert_eq!(h.client.service_count(), 0);
 
-        h.client
-            .register_service(&h.provider, &String::from_str(&h.env, "weather-api"), &1_000);
+        h.client.register_service(
+            &h.provider,
+            &String::from_str(&h.env, "weather-api"),
+            &1_000,
+        );
         assert_eq!(h.client.service_count(), 1);
 
         h.client
             .register_service(&h.provider, &String::from_str(&h.env, "maps-api"), &2_000);
         assert_eq!(h.client.service_count(), 2);
 
-        h.client
-            .register_service(&h.provider, &String::from_str(&h.env, "weather-api"), &1_500);
+        h.client.register_service(
+            &h.provider,
+            &String::from_str(&h.env, "weather-api"),
+            &1_500,
+        );
         assert_eq!(h.client.service_count(), 2);
     }
 }

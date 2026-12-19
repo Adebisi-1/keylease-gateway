@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_INCOMING_REQUEST_TIMEOUT_MS,
   DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
-  DEFAULT_REQUEST_TIMEOUT_MS,
   MAX_CACHE_TTL_MS,
   MAX_QUOTA_BATCH,
   MAX_QUOTA_FLUSH_MS,
@@ -67,7 +67,7 @@ describe('resolveConfig inbound timeouts', () => {
   it('defaults keep-alive and request timeouts', () => {
     const config = resolveConfig(base);
     expect(config.keepAliveTimeoutMs).toBe(DEFAULT_KEEP_ALIVE_TIMEOUT_MS);
-    expect(config.requestTimeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+    expect(config.incomingRequestTimeoutMs).toBe(DEFAULT_INCOMING_REQUEST_TIMEOUT_MS);
   });
 
   it('parses positive timeout values', () => {
@@ -77,7 +77,7 @@ describe('resolveConfig inbound timeouts', () => {
       KEYLEASE_REQUEST_TIMEOUT_MS: '2500',
     });
     expect(config.keepAliveTimeoutMs).toBe(15_000);
-    expect(config.requestTimeoutMs).toBe(2_500);
+    expect(config.incomingRequestTimeoutMs).toBe(2_500);
   });
 
   it('rejects zero, negative and non-numeric timeouts', () => {

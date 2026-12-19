@@ -487,6 +487,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           : serviceFrom(values, options),
         file: optionalString(values, 'file') ?? '.env',
         json: values.json === true,
+        ...(values.quiet === true ? { quiet: true } : {}),
         ...(unset ? { unset: true } : {}),
         ...(values.export === true ? { export: true } : {}),
       };

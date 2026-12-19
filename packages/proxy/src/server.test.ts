@@ -279,6 +279,45 @@ describe('proxy routing', () => {
     await app.close();
   });
 
+  it('forwards upstream status text and JSON body for 404, 429 and 500 responses', async () => {
+    const cases = [
+      { status: 404, statusText: 'Nope Not Found', body: { error: 'missing', code: 404 } },
+      { status: 429, statusText: 'Slow Down', body: { error: 'rate_limited', retry: true } },
+      { status: 500, statusText: 'Upstream Boom', body: { error: 'internal', detail: 'boom' } },
+    ] as const;
+
+    for (const testCase of cases) {
+      const { impl } = stubFetch(
+        () =>
+          new Response(JSON.stringify(testCase.body), {
+            status: testCase.status,
+            statusText: testCase.statusText,
+            headers: { 'content-type': 'application/json' },
+          }),
+      );
+
+      const app = buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+        fetchImpl: impl,
+      });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v1/weather',
+        headers: { authorization: `Bearer ${mintToken()}` },
+      });
+
+      expect(response.statusCode).toBe(testCase.status);
+      expect(response.statusMessage).toBe(testCase.statusText);
+      expect(response.headers['x-keylease-lease-id']).toBe('lease-1');
+      expect(response.headers['x-keylease-calls-remaining']).toBe('9');
+      expect(JSON.parse(response.body)).toEqual(testCase.body);
+
+      await app.close();
+    }
+  });
+
   it('forwards an allowed request and returns the upstream response', async () => {
     const { impl, calls } = stubFetch(() => okJson({ temperature: 21 }));
     const app = buildProxyServer({
@@ -799,7 +838,7 @@ describe('proxy routing', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe(decoded);
     expect(res.headers['content-encoding']).toBeUndefined();
-    expect(res.headers['content-length']).toBe(String(Buffer.byteLength(decoded)));
+    expect(res.headers['content-length']).toBeUndefined();
     expect(res.headers['content-type']).toContain('application/json');
     await app.close();
   });
@@ -1028,7 +1067,7 @@ describe('proxy routing', () => {
       const initial = await app.inject({ method: 'GET', url: '/metrics' });
       expect(initial.statusCode).toBe(200);
       expect(initial.headers['content-type']).toContain('text/plain');
-      expect(initial.body).toContain('keylease_requests_total 0');
+      expect(initial.body).not.toContain('keylease_requests_total{');
       expect(initial.body).toContain('keylease_requests_allowed_total 0');
       expect(calls).toHaveLength(0);
 
@@ -1046,12 +1085,37 @@ describe('proxy routing', () => {
 
       const updated = await app.inject({ method: 'GET', url: '/metrics' });
       expect(updated.statusCode).toBe(200);
-      expect(updated.body).toContain('keylease_requests_total 2');
+      expect(updated.body).toContain('keylease_requests_total{service="default",outcome="allowed"} 1');
+      expect(updated.body).toContain('keylease_requests_total{service="default",outcome="invalid_token"} 1');
       expect(updated.body).toContain('keylease_requests_allowed_total 1');
       expect(updated.body).toContain('keylease_requests_denied_total{error="invalid_token"} 1');
       expect(updated.body).toContain('keylease_upstream_latency_seconds_count 1');
       expect(updated.body).toContain('keylease_cache_hits_total');
       expect(updated.body).toContain('keylease_cache_misses_total');
+      await app.close();
+    });
+
+    it('labels request totals by configured service and escapes label values', async () => {
+      const { impl } = stubFetch(() => okJson({ ok: true }));
+      const app = buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+        fetchImpl: impl,
+        metricsEnabled: true,
+        metricsServiceId: 'weather-"api"\\v1\nedge',
+      });
+
+      await app.inject({
+        method: 'GET',
+        url: '/v1/data',
+        headers: { authorization: `Bearer ${mintToken()}` },
+      });
+
+      const metrics = await app.inject({ method: 'GET', url: '/metrics' });
+      expect(metrics.statusCode).toBe(200);
+      expect(metrics.body).toContain(
+        'keylease_requests_total{service="weather-\\"api\\"\\\\v1\\nedge",outcome="allowed"} 1',
+      );
       await app.close();
     });
 
@@ -1680,9 +1744,9 @@ describe('access log sizes', () => {
       path: '/echo',
       statusCode: 200,
       requestBytes: 5,
-      responseBytes: Number(res.headers['content-length']),
+      responseBytes: Buffer.byteLength(res.body),
     });
-    expect(Number(res.headers['content-length'])).toBeGreaterThan(0);
+    expect(lines[0]?.['responseBytes']).toBeGreaterThan(0);
     expect(JSON.stringify(lines[0])).not.toContain('secret');
     await app.close();
   });
