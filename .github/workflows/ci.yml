@@ -302,7 +302,9 @@ jobs:
         run: node scripts/benchmark-report.mjs packages/proxy/benchmark-results.json packages/proxy/benchmark-baseline.json benchmark-trend.md
 
       - name: Comment benchmark trend on PR
-        if: github.event_name == 'pull_request'
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" --body-file benchmark-trend.md

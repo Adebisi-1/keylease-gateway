@@ -496,14 +496,7 @@ impl KeyleaseCore {
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         bump_instance_ttl(&env);
-        env.events().publish(
-            (
-                Symbol::new(&env, "admin_proposed"),
-                config.admin.clone(),
-                new_admin.clone(),
-            ),
-            (1u32, env.ledger().timestamp()),
-        );
+        events::emit_admin_proposed(&env, &config.admin, &new_admin);
         Ok(())
     }
 
@@ -521,10 +514,7 @@ impl KeyleaseCore {
         config.admin = pending.clone();
         env.storage().instance().remove(&DataKey::PendingAdmin);
         store_config(&env, &config);
-        env.events().publish(
-            (Symbol::new(&env, "admin_changed"), pending.clone()),
-            (1u32, env.ledger().timestamp()),
-        );
+        events::emit_admin_changed(&env, &pending);
         Ok(())
     }
 
