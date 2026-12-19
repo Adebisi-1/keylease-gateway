@@ -221,8 +221,14 @@ function renderState(
   json: boolean,
   networkName?: string,
   contractId?: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): void {
   const pricePerCall = state.pricePaid / state.callsLimit;
+  const remainingCalls =
+    state.active && !state.settled && state.expiresAt > nowSeconds
+      ? Math.max(0, state.callsLimit - state.callsUsed)
+      : 0;
+  const expired = state.expiresAt <= nowSeconds;
   if (json) {
     io.out(
       JSON.stringify(
@@ -504,8 +510,9 @@ export async function statusCommand(
     return 2;
   }
 
-  const createClient = deps.createClient ?? ((a: StatusArgs) => defaultCreateClient(a, deps.logger));
-  const state = await createClient(args).getLeaseState(args.lease);
+  const provider =
+    deps.leaseStateProvider ?? deps.createClient?.(args) ?? defaultCreateClient(args, deps.logger);
+  const state = await provider.getLeaseState(args.lease);
   
   // Resolve network name and truncated contract id
   const networkName = 'networkName' in deps ? deps.networkName : (args.network ?? 'testnet');

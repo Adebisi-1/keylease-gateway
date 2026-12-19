@@ -136,6 +136,7 @@ const OPTION_SPEC = {
   'check-chain': { type: 'boolean' },
   prune: { type: 'boolean' },
   verbose: { type: 'boolean' },
+  quiet: { type: 'boolean' },
   all: { type: 'boolean' },
   unset: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
@@ -472,6 +473,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           : serviceFrom(values, options),
         file: optionalString(values, 'file') ?? '.env',
         json: values.json === true,
+        ...(values.quiet === true ? { quiet: true } : {}),
         ...(unset ? { unset: true } : {}),
       };
       return { command: 'env', args };
@@ -823,5 +825,4 @@ if (entryPoint !== undefined && import.meta.url === pathToFileURL(entryPoint).hr
   void run(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
-}
 }
