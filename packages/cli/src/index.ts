@@ -1048,8 +1048,6 @@ const OPTIONS: readonly OptionRow[] = [
 ];
 
 const FLAG_WIDTH = Math.max(...OPTIONS.map(({ flag }) => flag.length));
-// 2-space indent + flag column + 1 gap space before the description.
-const OPTION_DESCRIPTION_START = FLAG_WIDTH + 3;
 
 export const consoleIo: CliIo = {
   out(line = ''): void {
