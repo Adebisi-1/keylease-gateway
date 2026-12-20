@@ -36,7 +36,17 @@ import {
   type WhoamiArgs,
   type WhoamiDeps,
 } from './commands/config.js';
-import { sessionsCommand, type SessionsArgs, type SessionsDeps } from './commands/sessions.js';
+import {
+  exportSessionsCommand,
+  importSessionsCommand,
+  sessionsCommand,
+  type ExportSessionsArgs,
+  type ExportSessionsDeps,
+  type ImportSessionsArgs,
+  type ImportSessionsDeps,
+  type SessionsArgs,
+  type SessionsDeps,
+} from './commands/sessions.js';
 import {
   servicesCommand,
   DEFAULT_SERVICES_LIMIT,
@@ -121,6 +131,8 @@ export type Invocation =
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'config'; args: ConfigArgs }
   | { command: 'sessions'; args: SessionsArgs }
+  | { command: 'export-sessions'; args: ExportSessionsArgs }
+  | { command: 'import-sessions'; args: ImportSessionsArgs }
   | { command: 'services'; args: ServicesArgs }
   | { command: 'set-service-active'; args: SetServiceActiveArgs }
   | { command: 'doctor'; args: DoctorArgs }
@@ -138,7 +150,10 @@ export interface RunDeps {
   whoami?: WhoamiDeps;
   configCommand?: ConfigCommandDeps;
   sessions?: SessionsDeps;
+  'export-sessions'?: ExportSessionsDeps;
+  'import-sessions'?: ImportSessionsDeps;
   services?: ServicesDeps;
+  'set-service-active'?: SetServiceActiveDeps;
   setServiceActive?: SetServiceActiveDeps;
   doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
@@ -257,6 +272,10 @@ const KNOWN_COMMANDS = [
   'whoami',
   'config',
   'sessions',
+  'export-sessions',
+  'import-sessions',
+  'services',
+  'set-service-active',
   'doctor',
   'completions',
   'help',
@@ -776,6 +795,28 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         },
       };
     }
+    case 'export-sessions': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'export-sessions',
+        args: {
+          includeTokens: values['include-tokens'] === true,
+          output: optionalString(values, 'output'),
+          json: values.json === true,
+        },
+      };
+    }
+    case 'import-sessions': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'import-sessions',
+        args: {
+          file: requireString(values, 'file'),
+          replace: values.replace === true,
+          json: values.json === true,
+        },
+      };
+    }
     case 'services': {
       const subcommand = positionals[0];
       if (subcommand !== undefined && subcommand !== 'list') {
@@ -897,6 +938,10 @@ Usage:
   ${CLI_NAME} config  show [--json]
   ${CLI_NAME} config  init [--force]
   ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} export-sessions [--include-tokens] [--output <path>] [--json]
+  ${CLI_NAME} import-sessions --file <path> [--replace] [--json]
+  ${CLI_NAME} services [list] [--start <n>] [--limit <n>]
+  ${CLI_NAME} set-service-active --service <id> --active true|false --secret <key>
   ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
@@ -912,6 +957,10 @@ Commands:
   whoami      Show the resolved network, contract, consumer key and stored leases
   config      Show resolved configuration or write a starter .keyleaserc.json
   sessions    List locally stored leases or prune expired entries
+  export-sessions Export non-expired sessions to a secure JSON file
+  import-sessions Import and validate sessions from a JSON file
+  services    List registered services and their price per call
+  set-service-active Pause or resume a service as its provider
   doctor      Check config, session store, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
@@ -992,7 +1041,7 @@ function invocationFlags(invocation: Invocation): InvocationFlags {
 function withResolvedNetwork(invocation: Invocation, resolved: ResolvedConfig): Invocation {
   // `doctor` resolves its own config so it can tell which settings were
   // explicitly configured (and therefore whether to run network checks).
-  if (invocation.command === 'doctor') return invocation;
+  if (invocation.command === 'doctor' || invocation.command === 'config') return invocation;
   if (!('args' in invocation) || !('network' in invocation.args)) return invocation;
   return {
     ...invocation,
@@ -1033,7 +1082,7 @@ export async function run(
   let invocation: Invocation;
   const environment: Record<string, string | undefined> = deps.environment ?? process.env;
   const configFile: KeyleaseConfigFile | undefined = deps.config;
-  const explicitFlags: InvocationFlags = {};
+  let explicitFlags: InvocationFlags = {};
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
@@ -1069,6 +1118,7 @@ export async function run(
     throw error;
   }
 
+  explicitFlags = invocationFlags(invocation);
   logger.debug(`command=${invocation.command}`);
   if ('args' in invocation && 'network' in invocation.args) {
     const { network, rpc, contract } = invocation.args;
@@ -1118,12 +1168,16 @@ export async function run(
         });
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'export-sessions':
+        return await exportSessionsCommand(invocation.args, io, deps['export-sessions']);
+      case 'import-sessions':
+        return await importSessionsCommand(invocation.args, io, deps['import-sessions']);
       case 'services':
         return await servicesCommand(invocation.args, io, { logger, ...deps.services });
       case 'set-service-active':
         return await setServiceActiveCommand(invocation.args, io, {
           logger,
-          ...deps.setServiceActive,
+          ...(deps['set-service-active'] ?? deps.setServiceActive),
         });
       case 'doctor':
         return await doctorCommand(invocation.args, io, {
