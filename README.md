@@ -1311,6 +1311,10 @@ keylease-gateway/
 └── CONTRIBUTING.md
 ```
 
+For a command-first walkthrough covering prerequisites, workspace scripts, tests,
+and running the proxy against a local or Testnet contract, see the
+[local development guide](./docs/development.md).
+
 ## Development
 
 ```bash
