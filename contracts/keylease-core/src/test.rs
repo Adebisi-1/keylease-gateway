@@ -865,10 +865,7 @@ fn proposing_a_new_gateway_requires_the_admin() {
     let next = Address::generate(&h.env);
     h.env.mock_auths(&[]);
     let err = h.client.try_propose_gateway(&next).unwrap_err();
-    assert!(
-        err.is_err(),
-        "only the current admin may propose a gateway"
-    );
+    assert!(err.is_err(), "only the current admin may propose a gateway");
     assert_eq!(h.client.get_config().gateway, h.gateway);
     let err = h.client.try_accept_gateway().unwrap_err();
     assert_eq!(err.unwrap(), Error::Unauthorized);
@@ -960,7 +957,10 @@ fn pending_gateway_uses_instance_storage_like_pending_admin() {
 
     h.client.propose_gateway(&next);
     let pending: Option<Address> = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().get(&crate::DataKey::PendingGateway)
+        h.env
+            .storage()
+            .instance()
+            .get(&crate::DataKey::PendingGateway)
     });
     assert_eq!(pending, Some(next.clone()));
 
@@ -1683,20 +1683,20 @@ mod consumer_lease_index {
 
         // (start, limit, expected slice in ids)
         let cases: std::vec::Vec<(u32, u32, std::ops::Range<usize>)> = std::vec![
-            (0, 0, 0..0),                           // zero limit: empty page
-            (3, 0, 0..0),                           // zero limit mid-index
-            (0, 1, 0..1),                           // single entry
-            (0, MAX_CONSUMER_LEASES_PAGE - 1, 0..max - 1), // one below max page size
-            (0, MAX_CONSUMER_LEASES_PAGE, 0..max),  // exact max page size
-            (0, MAX_CONSUMER_LEASES_PAGE + 1, 0..max), // one over max is clamped
-            (0, u32::MAX, 0..max),                  // huge limit is clamped
-            (max as u32, MAX_CONSUMER_LEASES_PAGE, max..total), // second page at boundary
-            (max as u32, u32::MAX, max..total),     // clamp on second page
-            (max as u32 - 1, 2, max - 1..max + 1),  // crosses the page boundary
+            (0, 0, 0..0),                                               // zero limit: empty page
+            (3, 0, 0..0),                                               // zero limit mid-index
+            (0, 1, 0..1),                                               // single entry
+            (0, MAX_CONSUMER_LEASES_PAGE - 1, 0..max - 1),              // one below max page size
+            (0, MAX_CONSUMER_LEASES_PAGE, 0..max),                      // exact max page size
+            (0, MAX_CONSUMER_LEASES_PAGE + 1, 0..max),                  // one over max is clamped
+            (0, u32::MAX, 0..max),                                      // huge limit is clamped
+            (max as u32, MAX_CONSUMER_LEASES_PAGE, max..total),         // second page at boundary
+            (max as u32, u32::MAX, max..total),                         // clamp on second page
+            (max as u32 - 1, 2, max - 1..max + 1),                      // crosses the page boundary
             (max as u32 - 1, MAX_CONSUMER_LEASES_PAGE, max - 1..total), // trims at end
-            (total_u32, MAX_CONSUMER_LEASES_PAGE, total..total), // start at end
-            (total_u32 + 1, MAX_CONSUMER_LEASES_PAGE, total..total), // start past end
-            (u32::MAX, 1, total..total),            // saturated start+limit
+            (total_u32, MAX_CONSUMER_LEASES_PAGE, total..total),        // start at end
+            (total_u32 + 1, MAX_CONSUMER_LEASES_PAGE, total..total),    // start past end
+            (u32::MAX, 1, total..total),                                // saturated start+limit
         ];
 
         for (start, limit, expected_range) in cases {
@@ -1721,7 +1721,9 @@ mod consumer_lease_index {
             let mut walked = std::vec::Vec::new();
             let mut start = 0u32;
             loop {
-                let page = h.client.get_consumer_leases(&h.consumer, &start, &page_size);
+                let page = h
+                    .client
+                    .get_consumer_leases(&h.consumer, &start, &page_size);
                 let clamped = page_size.min(max);
                 assert!(page.len() <= clamped, "page_size={page_size} start={start}");
                 if page.is_empty() {
