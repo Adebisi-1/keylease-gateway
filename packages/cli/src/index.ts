@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import {
   acquireCommand,
+  DEFAULT_INDEX_TIMEOUT_MS,
   envCommand,
   quoteCommand,
   type AcquireArgs,
@@ -27,18 +28,48 @@ import {
   type UseCallArgs,
   type UseCallDeps,
 } from './commands/lifecycle.js';
-import { whoamiCommand, type WhoamiArgs, type WhoamiDeps } from './commands/config.js';
 import {
+  configCommand,
+  whoamiCommand,
+  type ConfigArgs,
+  type ConfigCommandDeps,
+  type WhoamiArgs,
+  type WhoamiDeps,
+} from './commands/config.js';
+import {
+  exportSessionsCommand,
+  importSessionsCommand,
   sessionsCommand,
+  type ExportSessionsArgs,
+  type ExportSessionsDeps,
+  type ImportSessionsArgs,
+  type ImportSessionsDeps,
   type SessionsArgs,
   type SessionsDeps,
 } from './commands/sessions.js';
+import {
+  servicesCommand,
+  DEFAULT_SERVICES_LIMIT,
+  MAX_SERVICES_LIMIT,
+  type ServicesArgs,
+  type ServicesDeps,
+} from './commands/services.js';
+import {
+  setServiceActiveCommand,
+  type SetServiceActiveArgs,
+  type SetServiceActiveDeps,
+} from './commands/provider.js';
 import {
   completionsCommand,
   COMPLETION_SHELLS,
   isCompletionShell,
   type CompletionsArgs,
 } from './commands/completions.js';
+import {
+  doctorCommand,
+  type DoctorArgs,
+  type DoctorDeps,
+} from './commands/doctor.js';
 import {
   loadConfigFile,
   resolveConfig,
@@ -48,6 +79,7 @@ import {
 import { CliError } from './errors.js';
 import { renderError } from './error-renderer.js';
 import { createDebugLogger, elapsedMs, noopLogger, redactUrl, type Logger } from './logger.js';
+import { validateServiceId, TransactionInterruptedError } from './client/soroban.js';
 
 export { CliError, redactToken } from './errors.js';
 
@@ -55,7 +87,7 @@ export const MAX_CALLS = 1_000_000;
 export const MAX_DURATION = 31_536_000;
 
 export const CLI_NAME = 'keylease';
-export const CLI_VERSION = '0.1.0';
+export const CLI_VERSION = (await import('../package.json', { with: { type: 'json' } })).default.version as string;
 
 /** Maximum lease duration in seconds (365 days). */
 export const MAX_DURATION_SECONDS = 365 * 24 * 60 * 60;
@@ -78,8 +110,10 @@ export type CommandName =
   | 'use-call'
   | 'release'
   | 'whoami'
+  | 'config'
   | 'sessions'
-  | 'completions';
+  | 'completions'
+  | 'doctor';
 
 export type Invocation =
   | { command: 'help' }
@@ -93,7 +127,9 @@ export type Invocation =
   | { command: 'use-call'; args: UseCallArgs }
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
+  | { command: 'config'; args: ConfigArgs }
   | { command: 'sessions'; args: SessionsArgs }
+  | { command: 'doctor'; args: DoctorArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
 export interface RunDeps {
@@ -106,7 +142,9 @@ export interface RunDeps {
   'use-call'?: UseCallDeps;
   release?: unknown;
   whoami?: WhoamiDeps;
+  configCommand?: ConfigCommandDeps;
   sessions?: SessionsDeps;
+  doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
   /** Environment consulted for `KEYLEASE_*` config (default: `process.env`). */
@@ -124,8 +162,17 @@ const OPTION_SPEC = {
   duration: { type: 'string' },
   secret: { type: 'string' },
   lease: { type: 'string', multiple: true },
+  remove: { type: 'string', multiple: true },
+  active: { type: 'string' },
+  start: { type: 'string' },
+  limit: { type: 'string' },
   fee: { type: 'string' },
   timeout: { type: 'string' },
+  'index-timeout': { type: 'string' },
+  'wait-for-index': { type: 'boolean' },
+  'include-tokens': { type: 'boolean' },
+  output: { type: 'string' },
+  replace: { type: 'boolean' },
   token: { type: 'string' },
   network: { type: 'string' },
   rpc: { type: 'string' },
@@ -139,6 +186,9 @@ const OPTION_SPEC = {
   quiet: { type: 'boolean' },
   all: { type: 'boolean' },
   unset: { type: 'boolean' },
+  export: { type: 'boolean' },
+  yes: { type: 'boolean' },
+  force: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -209,7 +259,9 @@ const KNOWN_COMMANDS = [
   'use-call',
   'release',
   'whoami',
+  'config',
   'sessions',
+  'doctor',
   'completions',
   'help',
   'version',
@@ -261,15 +313,38 @@ function optionalString(values: ParsedOptions, name: keyof ParsedOptions): strin
   return value;
 }
 
-function requireLeaseIds(values: ParsedOptions): string[] {
-  const raw = values.lease;
-  if (raw === undefined) throw new CliError('--lease is required', 'missing_option');
+function splitIdList(raw: string | string[] | undefined, name: keyof ParsedOptions): string[] {
+  if (raw === undefined) return [];
   const valuesToSplit = Array.isArray(raw) ? raw : [raw];
-  const leaseIds = valuesToSplit.flatMap((value) => value.split(',').map((id) => id.trim()));
-  if (leaseIds.some((id) => id.length === 0)) {
-    throw new CliError('--lease must contain non-empty lease IDs', 'invalid_option');
+  const ids = valuesToSplit.flatMap((value) => value.split(',').map((id) => id.trim()));
+  if (ids.some((id) => id.length === 0)) {
+    throw new CliError(`--${name} must contain non-empty lease IDs`, 'invalid_option');
   }
-  return [...new Set(leaseIds)];
+  return [...new Set(ids)];
+}
+
+function requireLeaseIds(values: ParsedOptions): string[] {
+  if (values.lease === undefined) throw new CliError('--lease is required', 'missing_option');
+  return splitIdList(values.lease, 'lease');
+}
+
+function parseStrictBoolean(raw: string, name: keyof ParsedOptions): boolean {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new CliError(`--${name} must be "true" or "false", got "${raw}"`, 'invalid_option');
+}
+
+function optionalNonNegativeInt(values: ParsedOptions, name: keyof ParsedOptions): number | undefined {
+  const raw = optionalString(values, name);
+  if (raw === undefined) return undefined;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new CliError(`--${name} must be a non-negative integer, got "${raw}"`, 'invalid_option');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new CliError(`--${name} must be a non-negative integer, got "${raw}"`, 'invalid_option');
+  }
+  return parsed;
 }
 
 function requirePositiveInt(values: ParsedOptions, name: keyof ParsedOptions): number {
@@ -308,6 +383,39 @@ function requireDuration(values: ParsedOptions): number {
     );
   }
   return duration;
+}
+
+function parseIndexTimeoutMs(values: ParsedOptions): number | undefined {
+  const raw = optionalString(values, 'index-timeout');
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const msMatch = /^([0-9]+)ms$/i.exec(trimmed);
+  if (msMatch) {
+    const ms = Number(msMatch[1]);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new CliError(`--index-timeout must be a positive duration, got "${raw}"`, 'invalid_option');
+    }
+    return ms;
+  }
+  const sMatch = /^([0-9]+(?:\.[0-9]+)?)s$/i.exec(trimmed);
+  if (sMatch) {
+    const ms = Math.round(Number(sMatch[1]) * 1000);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new CliError(`--index-timeout must be a positive duration, got "${raw}"`, 'invalid_option');
+    }
+    return ms;
+  }
+  if (/^[0-9]+$/.test(trimmed)) {
+    const ms = Number(trimmed);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new CliError(`--index-timeout must be a positive duration, got "${raw}"`, 'invalid_option');
+    }
+    return ms;
+  }
+  throw new CliError(
+    `--index-timeout must be a positive duration (e.g. 30s, 500ms, or milliseconds), got "${raw}"`,
+    'invalid_option',
+  );
 }
 
 function validateRpcUrl(url: string): void {
@@ -400,6 +508,22 @@ function serviceFrom(values: ParsedOptions, options: ParseOptions): string {
 }
 
 /**
+ * Validates `--service` against the contract's documented length and charset
+ * rules before any RPC or signing work is attempted. Mirrors
+ * `validate_service_id` in keylease-core: 1-64 ASCII letters, digits, `-`,
+ * `_` or `.`, with no whitespace. Values are never trimmed.
+ */
+function requireValidService(service: string | undefined): void {
+  if (service === undefined || service.length === 0) return;
+  try {
+    validateServiceId(service);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new CliError(`--service: ${message}`, 'invalid_option');
+  }
+}
+
+/**
  * Turns a raw argv slice into a typed invocation. Pure and side-effect free so
  * CLI parameter parsing can be unit tested directly.
  */
@@ -428,8 +552,8 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       ensureNoPositionals(positionals);
       const dryRun = values['dry-run'] === true;
       const secret = optionalString(values, 'secret');
-      const duration = requireDuration(values);
       const calls = requirePositiveInt(values, 'calls');
+      const duration = requireDuration(values);
       if (calls > MAX_CALLS) {
         throw new CliError(`--calls cannot exceed ${MAX_CALLS}, got ${calls}`, 'invalid_option');
       }
@@ -439,13 +563,18 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           'invalid_option',
         );
       }
+      if (!dryRun && secret === undefined) {
+        throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
+      }
       const args: AcquireArgs = {
         ...transactionArgs(values),
-        service: serviceFrom(values, options),
+        service,
         calls,
         duration,
         secret,
         dryRun,
+        waitForIndex: values['wait-for-index'] === true,
+        indexTimeoutMs: indexTimeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS,
         json: values.json === true,
         quiet: values.quiet === true,
       };
@@ -453,12 +582,28 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     }
     case 'quote': {
       ensureNoPositionals(positionals);
+      const all = values.all === true;
+      if (all && optionalString(values, 'service') !== undefined) {
+        throw new CliError('--service cannot be used with --all', 'invalid_option');
+      }
+      if (all) {
+        return {
+          command: 'quote',
+          args: {
+            ...networkArgs(values),
+            all: true,
+            calls: optionalPositiveInt(values, 'calls') ?? 1,
+            json: values.json === true,
+          },
+        };
+      }
       return {
         command: 'quote',
         args: {
           ...networkArgs(values),
-          service: requireString(values, 'service'),
+          service,
           calls: requirePositiveInt(values, 'calls'),
+          all: false,
           json: values.json === true,
         },
       };
@@ -466,15 +611,18 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     case 'env': {
       ensureNoPositionals(positionals);
       const unset = values.unset === true;
+      // --unset removes every KeyLease-managed key, so no service is needed.
+      const service = unset
+        ? (optionalString(values, 'service') ?? options.defaultService ?? '')
+        : serviceFrom(values, options);
+      if (service) requireValidService(service);
       const args: EnvArgs = {
-        // --unset removes every KeyLease-managed key, so no service is needed.
-        service: unset
-          ? (optionalString(values, 'service') ?? options.defaultService ?? '')
-          : serviceFrom(values, options),
+        service,
         file: optionalString(values, 'file') ?? '.env',
         json: values.json === true,
         ...(values.quiet === true ? { quiet: true } : {}),
         ...(unset ? { unset: true } : {}),
+        ...(values.export === true ? { export: true } : {}),
       };
       return { command: 'env', args };
     }
@@ -513,6 +661,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireLeaseIds(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(values.yes === true ? { yes: true } : {}),
         },
       };
     }
@@ -525,6 +674,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireLeaseIds(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(values.yes === true ? { yes: true } : {}),
         },
       };
     }
@@ -564,11 +714,110 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         },
       };
     }
+    case 'config': {
+      const action = positionals[0];
+      if (action === undefined) {
+        throw new CliError(
+          'config requires a subcommand (supported: show, init)',
+          'missing_option',
+        );
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      if (action === 'show') {
+        if (values.force === true) {
+          throw new CliError('--force is only valid with "config init"', 'invalid_option');
+        }
+        return {
+          command: 'config',
+          args: {
+            action: 'show',
+            ...networkArgs(values),
+            service: optionalString(values, 'service'),
+            json: values.json === true,
+            force: false,
+          },
+        };
+      }
+      if (action === 'init') {
+        if (values.json === true) {
+          throw new CliError('--json is only valid with "config show"', 'invalid_option');
+        }
+        return {
+          command: 'config',
+          args: {
+            action: 'init',
+            ...networkArgs(values),
+            service: optionalString(values, 'service'),
+            json: false,
+            force: values.force === true,
+          },
+        };
+      }
+      throw new CliError(
+        `unknown config subcommand "${action}" (expected show or init)`,
+        'unknown_command',
+      );
+    }
     case 'sessions': {
       ensureNoPositionals(positionals);
+      const remove = splitIdList(values.remove, 'remove');
+      if (values.prune === true && remove.length > 0) {
+        throw new CliError('--prune cannot be combined with --remove', 'invalid_option');
+      }
       return {
         command: 'sessions',
-        args: { prune: values.prune === true, json: values.json === true },
+        args: {
+          prune: values.prune === true,
+          ...(remove.length > 0 ? { remove } : {}),
+          json: values.json === true,
+        },
+      };
+    }
+    case 'services': {
+      const subcommand = positionals[0];
+      if (subcommand !== undefined && subcommand !== 'list') {
+        throw new CliError(`unexpected argument "${subcommand}"`, 'unexpected_argument');
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      const start = optionalNonNegativeInt(values, 'start') ?? 0;
+      const limit = optionalPositiveInt(values, 'limit') ?? DEFAULT_SERVICES_LIMIT;
+      if (limit > MAX_SERVICES_LIMIT) {
+        throw new CliError(
+          `--limit cannot exceed ${MAX_SERVICES_LIMIT}, got ${limit}`,
+          'invalid_option',
+        );
+      }
+      return {
+        command: 'services',
+        args: { ...networkArgs(values), start, limit, json: values.json === true },
+      };
+    }
+    case 'set-service-active': {
+      ensureNoPositionals(positionals);
+      const active = parseStrictBoolean(requireString(values, 'active'), 'active');
+      return {
+        command: 'set-service-active',
+        args: {
+          ...transactionArgs(values),
+          service: requireString(values, 'service'),
+          active,
+          secret: requireString(values, 'secret'),
+          json: values.json === true,
+        },
+      };
+    }
+    case 'doctor': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'doctor',
+        args: {
+          ...networkArgs(values),
+          json: values.json === true,
+        },
       };
     }
     case 'completions': {
@@ -595,7 +844,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         : [...KNOWN_COMMANDS, ...knownOptionNames()];
       const suggestions = closestSuggestions(rawCommand, candidates);
       throw new CliError(
-        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions or completions)` +
+        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions, services, set-service-active or completions)` +
           formatSuggestion(suggestions),
         'unknown_command',
       );
@@ -603,20 +852,51 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
   }
 }
 
+/** Maximum width (in columns) for wrapped help text. */
+export const WRAP_WIDTH = 80;
+
+/**
+ * Pure wrapping helper with a configurable width.
+ *
+ * Splits `text` on whitespace (spaces and tabs) and rebuilds it into lines no
+ * longer than `width` columns. Long tokens (e.g. long flag names) are never
+ * split in the middle, so a single token longer than `width` may still emit an
+ * overlong line rather than break a flag.
+ */
+export function wrapLines(text: string, width: number = WRAP_WIDTH): string[] {
+  const lines: string[] = [];
+  let current = '';
+  for (const word of text.split(/\s+/)) {
+    if (word.length === 0) continue;
+    const next = current ? `${current} ${word}` : word;
+    if (next.length <= width) {
+      current = next;
+    } else {
+      if (current !== '') lines.push(current);
+      current = word;
+    }
+  }
+  if (current !== '') lines.push(current);
+  return lines;
+}
+
 export function renderHelp(): string {
   return `${CLI_NAME} ${CLI_VERSION} - Soroban lease manager for KeyLease gateways
 
 Usage:
-  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>] [--wait-for-index] [--index-timeout <duration>]
+  ${CLI_NAME} quote   (--service <id> --calls <count> | --all [--calls <count>])
   ${CLI_NAME} env     --service <id> [--file <path>]
-  ${CLI_NAME} env     --unset [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
-  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
-  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
+  ${CLI_NAME} config  show [--json]
+  ${CLI_NAME} config  init [--force]
   ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
@@ -629,33 +909,40 @@ Commands:
   use-call    Commit served calls on chain as the registered gateway
   release     Release an expired lease to claim the consumer refund
   whoami      Show the resolved network, contract, consumer key and stored leases
+  config      Show resolved configuration or write a starter .keyleaserc.json
   sessions    List locally stored leases or prune expired entries
+  doctor      Check config, session store, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
 Options:
-  --service <id>       Service identifier the lease is scoped to (default: .keyleaserc.json);
-                       --service, --secret, --rpc and --contract reject empty values as missing
-  --calls <count>      Number of API calls the lease authorises
-  --duration <secs>    Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
-  --secret <key>       Stellar secret seed (S...) of the consumer account
-  --lease <id>         On-chain lease id (repeatable or comma-separated for settle/revoke)
-  --fee <stroops>      Transaction inclusion fee in stroops (positive integer)
-  --timeout <seconds>  Transaction envelope timeout (positive integer; default: 60)
-  --dry-run            Quote the price of --calls without signing or submitting
-  --lease <id>         On-chain lease id (decimal u64)
-  --token <token>      Session bearer token to verify offline
-  --check-chain        Check the token's current lease over Soroban RPC
-  --all                Summarise usage of every stored unexpired lease (for "status")
-  --file <path>        Target env file for "env" (default: .env)
-  --unset              Remove the KeyLease session keys from the env file (for "env")
-  --network <name>     testnet | mainnet | local (default: testnet)
-  --rpc <url>          Soroban RPC endpoint override
-  --contract <id>      keylease-core contract id override
-  --prune              Remove expired sessions (for "sessions")
-  --json               Machine-readable JSON output
-  --quiet              Suppress human-readable success output (errors still go to stderr)
-  --verbose            Print debug diagnostics (network, RPC calls, polling) to stderr
-  -h, --help           Show this help
+  --service <id>              Service identifier the lease is scoped to (default: .keyleaserc.json);
+                              --service, --secret, --rpc and --contract reject empty values as missing
+  --calls <count>             Number of API calls the lease authorises
+  --duration <secs>           Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
+  --secret <key>              Stellar secret seed (S...) of the consumer account
+  --lease <id>                On-chain lease id (repeatable or comma-separated for settle/revoke)
+  --fee <stroops>             Transaction inclusion fee in stroops (positive integer)
+  --timeout <seconds>         Transaction envelope timeout (positive integer; default: 60)
+  --wait-for-index            Wait until the acquired lease appears in consumer leases index
+  --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms; default: 30s)
+  --dry-run                   Quote the price of --calls without signing or submitting
+  --lease <id>                On-chain lease id (decimal u64)
+  --token <token>             Session bearer token to verify offline
+  --check-chain               Check the token's current lease over Soroban RPC
+  --all                       Summarise usage of stored unexpired leases (status) or quote all services (quote)
+  --file <path>               Target env file for "env" (default: .env) or input JSON for "import-sessions"
+  --output <path>             Destination file path for "export-sessions" (requires 0600 or narrower permissions)
+  --include-tokens            Include unredacted session tokens when running "export-sessions"
+  --replace                   Allow "import-sessions" to overwrite existing lease IDs
+  --unset                     Remove the KeyLease session keys from the env file (for "env")
+  --network <name>            testnet | mainnet | local (default: testnet)
+  --rpc <url>                 Soroban RPC endpoint override
+  --contract <id>             keylease-core contract id override
+  --prune                     Remove expired sessions (for "sessions")
+  --json                      Machine-readable JSON output
+  --quiet                     Suppress human-readable success output (errors still go to stderr)
+  --verbose                   Print debug diagnostics (network, RPC calls, polling) to stderr
+  -h, --help                  Show this help
 
 Error reference:
   Contract error codes (Error(n)), their causes and fixes:
@@ -666,6 +953,103 @@ Configuration:
   defaultService. Precedence: flag > KEYLEASE_* environment > file > default.
 `;
 }
+
+const OPTIONS: readonly OptionRow[] = [
+  {
+    flag: '--service <id>',
+    description:
+      'Service identifier the lease is scoped to (default: .keyleaserc.json); --service, --secret, --rpc and --contract reject empty values as missing',
+  },
+  {
+    flag: '--calls <count>',
+    description: 'Number of API calls the lease authorises',
+  },
+  {
+    flag: '--duration <secs>',
+    description: `Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)`,
+  },
+  {
+    flag: '--secret <key>',
+    description: 'Stellar secret seed (S...) of the consumer account',
+  },
+  {
+    flag: '--lease <id>',
+    description: 'On-chain lease id (repeatable or comma-separated for settle/revoke)',
+  },
+  {
+    flag: '--fee <stroops>',
+    description: 'Transaction inclusion fee in stroops (positive integer)',
+  },
+  {
+    flag: '--timeout <seconds>',
+    description: 'Transaction envelope timeout (positive integer; default: 60)',
+  },
+  {
+    flag: '--dry-run',
+    description: 'Quote the price of --calls without signing or submitting',
+  },
+  {
+    flag: '--lease <id>',
+    description: 'On-chain lease id (decimal u64)',
+  },
+  {
+    flag: '--token <token>',
+    description: 'Session bearer token to verify offline',
+  },
+  {
+    flag: '--check-chain',
+    description: 'Check the token\'s current lease over Soroban RPC',
+  },
+  {
+    flag: '--all',
+    description: 'Summarise usage of every stored unexpired lease (for "status")',
+  },
+  {
+    flag: '--file <path>',
+    description: 'Target env file for "env" (default: .env)',
+  },
+  {
+    flag: '--unset',
+    description: 'Remove the KeyLease session keys from the env file (for "env")',
+  },
+  {
+    flag: '--network <name>',
+    description: 'testnet | mainnet | local (default: testnet)',
+  },
+  {
+    flag: '--rpc <url>',
+    description: 'Soroban RPC endpoint override',
+  },
+  {
+    flag: '--contract <id>',
+    description: 'keylease-core contract id override',
+  },
+  {
+    flag: '--prune',
+    description: 'Remove expired sessions (for "sessions")',
+  },
+  {
+    flag: '--json',
+    description: 'Machine-readable JSON output',
+  },
+  {
+    flag: '--quiet',
+    description: 'Suppress human-readable success output (errors still go to stderr)',
+  },
+  {
+    flag: '--verbose',
+    description: 'Print debug diagnostics (network, RPC calls, polling) to stderr',
+  },
+  {
+    flag: '-h, --help',
+    description: 'Show this help',
+  },
+];
+
+const FLAG_WIDTH = Math.max(...OPTIONS.map(({ flag }) => flag.length));
+// 2-space indent + flag column + 1 gap space before the description.
+const OPTION_DESCRIPTION_START = FLAG_WIDTH + 3;
+const OPTION_DESCRIPTION_WIDTH = WRAP_WIDTH - OPTION_DESCRIPTION_START;
 
 export const consoleIo: CliIo = {
   out(line = ''): void {
@@ -702,6 +1086,9 @@ function invocationFlags(invocation: Invocation): InvocationFlags {
 
 /** Applies resolved network settings to commands that talk to Soroban RPC. */
 function withResolvedNetwork(invocation: Invocation, resolved: ResolvedConfig): Invocation {
+  // `doctor` resolves its own config so it can tell which settings were
+  // explicitly configured (and therefore whether to run network checks).
+  if (invocation.command === 'doctor') return invocation;
   if (!('args' in invocation) || !('network' in invocation.args)) return invocation;
   return {
     ...invocation,
@@ -737,21 +1124,38 @@ export async function run(
     : noopLogger;
   const json = hasJsonFlag(argv);
   const quiet = argv.includes('--quiet');
-  const io: CliIo = quiet ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
+  const io: CliIo = quiet && !json ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
 
   let invocation: Invocation;
+  let environment: Record<string, string | undefined> = deps.environment ?? process.env;
+  let configFile: KeyleaseConfigFile | undefined = deps.config;
+  let explicitFlags: InvocationFlags = {};
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
     } else {
-      const env = deps.environment ?? process.env;
-      const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
-      const defaults = resolveConfig({ env, file });
-      const parsed = parseArgv(argv, { defaultService: defaults.service });
-      invocation = withResolvedNetwork(
-        parsed,
-        resolveConfig({ flags: invocationFlags(parsed), env, file }),
-      );
+      // `doctor` reports config problems as failed checks instead of exiting
+      // before it can print them, so it parses and resolves config itself.
+      // Try a config-free parse first; commands that need a file default (for
+      // example `env` without `--service`) fall through to the normal path.
+      let standalone: Invocation | undefined;
+      try {
+        standalone = parseArgv(argv);
+      } catch {
+        // Not parseable without config defaults; use the normal path below.
+      }
+      if (standalone?.command === 'doctor') {
+        invocation = standalone;
+      } else {
+        const env = deps.environment ?? process.env;
+        const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
+        const defaults = resolveConfig({ env, file });
+        const parsed = parseArgv(argv, { defaultService: defaults.service });
+        invocation = withResolvedNetwork(
+          parsed,
+          resolveConfig({ flags: invocationFlags(parsed), env, file }),
+        );
+      }
     }
   } catch (error) {
     if (error instanceof CliError) {
@@ -800,8 +1204,23 @@ export async function run(
         );
       case 'whoami':
         return await whoamiCommand(invocation.args, io, deps.whoami);
+      case 'config':
+        return await configCommand(invocation.args, io, {
+          ...deps.configCommand,
+          environment,
+          file: configFile,
+          flags: explicitFlags,
+          cwd: deps.cwd,
+        });
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'doctor':
+        return await doctorCommand(invocation.args, io, {
+          cwd: deps.cwd,
+          env: deps.environment,
+          config: deps.config,
+          ...deps.doctor,
+        });
       case 'completions':
         return await completionsCommand(invocation.args, io);
     }
@@ -809,6 +1228,12 @@ export async function run(
     if (error instanceof CliError) {
       renderError(error, io, json);
       return error.exitCode;
+    }
+    if (error instanceof TransactionInterruptedError) {
+      io.err(
+        `Transaction ${error.hash} was interrupted; check an explorer for its status`,
+      );
+      return 130;
     }
     renderError(error, io, json);
     return 1;

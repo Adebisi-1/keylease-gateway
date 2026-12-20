@@ -26,6 +26,7 @@ import { elapsedMs, noopLogger, redactUrl, type Logger } from '../logger.js';
  * ```text
  * init(admin, token, gateway)
  * register_service(provider, service, price_per_call) -> Service
+ * set_service_active(provider, service, active)     -> Service
  * quote(service, calls)                              -> i128
  * create_lease(consumer, service, calls, duration)   -> u64   (pulls escrow)
  * use_call(lease_id, count)                          -> Lease (gateway only)
@@ -175,6 +176,21 @@ export class LeaseNotFoundError extends SorobanError {
   }
 }
 
+/**
+ * Thrown when a user interrupts a transaction wait with SIGINT. Carries the
+ * transaction hash so the caller can report it and let the user check an
+ * explorer without knowing whether the transaction was submitted.
+ */
+export class TransactionInterruptedError extends SorobanError {
+  readonly hash: string;
+
+  constructor(hash: string) {
+    super(`transaction ${hash} was interrupted by SIGINT`);
+    this.name = 'TransactionInterruptedError';
+    this.hash = hash;
+  }
+}
+
 /** Raised when the contract itself traps with one of its `Error` variants. */
 export class ContractCallError extends SorobanError {
   readonly code: number | null;
@@ -220,6 +236,27 @@ export interface ClientEnv {
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Sleeps for `ms` milliseconds, but resolves early with `'interrupted'` if the
+ * `interrupt` promise resolves first (e.g. a SIGINT was received). The
+ * underlying timer is always cleared, even when the sleep is interrupted.
+ */
+async function interruptibleSleep(
+  ms: number,
+  interrupt: Promise<void>,
+): Promise<'slept' | 'interrupted'> {
+  let timer: NodeJS.Timeout | undefined;
+  const slept = new Promise<'slept'>((resolve) => {
+    timer = setTimeout(() => resolve('slept'), ms);
+  });
+  const outcome = await Promise.race([
+    slept,
+    interrupt.then(() => 'interrupted' as const),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  return outcome;
 }
 
 function requireFiniteNumber(value: unknown, field: string): number {
@@ -367,6 +404,15 @@ export interface ErrorMessage {
   nextStep: string;
 }
 
+/** Numeric ABI: 1–14 verified against the deployed testnet WASM; later entries are additive source ABI. */
+export const CONTRACT_ERROR_VARIANTS = {
+  AlreadyInitialized: 1, NotInitialized: 2, UnknownService: 3, ServiceInactive: 4,
+  LeaseNotFound: 5, LeaseInactive: 6, LeaseExpired: 7, LeaseNotSettleable: 8,
+  AlreadySettled: 9, InvalidCalls: 10, InvalidDuration: 11, InvalidPrice: 12,
+  InvalidAmount: 13, Unauthorized: 14, InvalidConsumer: 15, BatchTooLarge: 16,
+  InvalidService: 17, SameAdminAndGateway: 18, Paused: 19,
+} as const;
+
 export function mapContractError(code: number | null): ErrorMessage {
   switch (code) {
     case 1:
@@ -439,155 +485,22 @@ export function mapContractError(code: number | null): ErrorMessage {
         message: 'Operation not authorized',
         nextStep: 'You do not have permission for this operation. Check that you are using the correct account.',
       };
+    case 15:
+      return { message: 'The contract cannot be its own lease consumer', nextStep: 'Use the funded consumer account that will own the lease and receive refunds.' };
+    case 16:
+      return { message: 'Settlement batch exceeds the contract limit', nextStep: 'Submit at most 50 lease IDs in each settle_many invocation.' };
+    case 17:
+      return { message: 'Invalid service identifier', nextStep: 'Use 1–64 ASCII letters, digits, hyphens, underscores or dots.' };
+    case 18:
+      return { message: 'Admin and gateway must be different accounts', nextStep: 'Initialize with separate administrative and quota-committing accounts.' };
+    case 19:
+      return { message: 'New leases are paused by the administrator', nextStep: 'Contact the operator; existing leases can still be served, revoked and settled.' };
     default:
       return {
         message: 'An unknown contract error occurred',
         nextStep: 'Check the detailed error information below. If the problem persists, contact support.',
       };
   }
-}
-
-/**
- * Determines if an error is a transient RPC failure that should be retried.
- * Retries on:
- * - 429 (Too Many Requests)
- * - 5xx errors (server errors)
- * - Timeout errors
- * Never retries on contract errors or other client errors.
- */
-function isTransientError(error: unknown): boolean {
-  // Network timeout errors
-  if (error instanceof Error) {
-    const message = error.message.toLowerCase();
-    if (message.includes('timeout') || message.includes('econnrefused') || message.includes('enotfound')) {
-      return true;
-    }
-  }
-
-  // HTTP error responses
-  if (typeof error === 'object' && error !== null) {
-    const err = error as Record<string, unknown>;
-    const status = err.status as unknown;
-    if (typeof status === 'number') {
-      // 429 Too Many Requests
-      if (status === 429) {
-        return true;
-      }
-      // 5xx Server Errors
-      if (status >= 500 && status < 600) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-/**
- * Extracts the Retry-After value from a response in seconds.
- * Handles both seconds (numeric) and HTTP-date formats.
- */
-function getRetryAfterSeconds(error: unknown): number | null {
-  if (typeof error === 'object' && error !== null) {
-    const err = error as Record<string, unknown>;
-    const retryAfter = err.retryAfter as unknown;
-
-    if (typeof retryAfter === 'number') {
-      // Already in seconds
-      return retryAfter;
-    }
-    if (typeof retryAfter === 'string') {
-      // Try parsing as a number (seconds)
-      const seconds = Number(retryAfter);
-      if (Number.isFinite(seconds) && seconds > 0) {
-        return seconds;
-      }
-      // Try parsing as HTTP-date (we'll do simple check; full parsing is complex)
-      try {
-        const date = new Date(retryAfter);
-        if (!isNaN(date.getTime())) {
-          const delayMs = date.getTime() - Date.now();
-          if (delayMs > 0) {
-            return Math.ceil(delayMs / 1000);
-          }
-        }
-      } catch {
-        // Ignore parse errors
-      }
-    }
-  }
-
-  return null;
-}
-
-/**
- * Configuration for retry behavior with exponential backoff.
- */
-interface RetryConfig {
-  maxAttempts: number;
-  initialDelayMs: number;
-  maxDelayMs: number;
-  backoffMultiplier: number;
-}
-
-const DEFAULT_RETRY_CONFIG: RetryConfig = {
-  maxAttempts: 5,
-  initialDelayMs: 100,
-  maxDelayMs: 10_000,
-  backoffMultiplier: 2,
-};
-
-/**
- * Executes an async operation with exponential backoff retry on transient errors.
- * - Retries only on 429, 5xx, and timeout errors
- * - Never retries on contract errors or other application errors
- * - Respects Retry-After header when present
- * - Caps total attempts by maxAttempts
- *
- * @param operation The async operation to retry
- * @param sleep Function to sleep between retries (injected for testing)
- * @param config Retry configuration
- * @returns The result of the operation
- * @throws The last error if all retries are exhausted or a non-transient error occurs
- */
-async function withRetry<T>(
-  operation: () => Promise<T>,
-  sleep: (ms: number) => Promise<void>,
-  config: Partial<RetryConfig> = {},
-): Promise<T> {
-  const finalConfig = { ...DEFAULT_RETRY_CONFIG, ...config };
-  let lastError: unknown;
-
-  for (let attempt = 0; attempt < finalConfig.maxAttempts; attempt += 1) {
-    try {
-      return await operation();
-    } catch (error) {
-      // Never retry on non-transient errors (including ContractCallError)
-      if (!isTransientError(error)) {
-        throw error;
-      }
-
-      // Don't sleep after the last failed attempt
-      if (attempt === finalConfig.maxAttempts - 1) {
-        throw error;
-      }
-
-      lastError = error;
-
-      // Calculate delay: check for Retry-After first, then use exponential backoff
-      let delayMs = finalConfig.initialDelayMs * Math.pow(finalConfig.backoffMultiplier, attempt);
-      delayMs = Math.min(delayMs, finalConfig.maxDelayMs);
-
-      const retryAfterSeconds = getRetryAfterSeconds(error);
-      if (retryAfterSeconds !== null) {
-        delayMs = Math.min(retryAfterSeconds * 1000, finalConfig.maxDelayMs);
-      }
-
-      await sleep(delayMs);
-    }
-  }
-
-  throw lastError ?? new SorobanError('retry exhausted');
 }
 
 export class SorobanClient {
@@ -797,6 +710,26 @@ export class SorobanClient {
     return parseServiceState(returnValue);
   }
 
+  /** Provider-side pause (`active = false`) or resume (`active = true`) of a service. */
+  async setServiceActive(
+    provider: Keypair,
+    service: string,
+    active: boolean,
+  ): Promise<ServiceState> {
+    validateServiceId(service);
+    const { returnValue } = await this.invoke({
+      signer: provider,
+      method: 'set_service_active',
+      args: [
+        nativeToScVal(Address.fromString(provider.publicKey()), { type: 'address' }),
+        nativeToScVal(service, { type: 'string' }),
+        nativeToScVal(active, { type: 'bool' }),
+      ],
+    });
+    if (!returnValue) throw new SorobanError('set_service_active returned no service');
+    return parseServiceState(returnValue);
+  }
+
   /** Reads a lease's current state by simulating `get_lease`. */
   async getLeaseState(leaseId: string): Promise<LeaseState> {
     const id = parseLeaseId(leaseId);
@@ -828,6 +761,32 @@ export class SorobanClient {
     const native = scValToNative(retval);
     if (!Array.isArray(native)) return [];
     return native.map((s) => String(s));
+  }
+
+  /**
+   * Paginates lease IDs owned by `consumer` via `get_consumer_leases(consumer, start, limit)`.
+   * Returns decimal lease ID strings for the requested page.
+   */
+  async getConsumerLeases(consumer: string, start = 0, limit = 50): Promise<string[]> {
+    if (!StrKey.isValidEd25519PublicKey(consumer)) {
+      throw new SorobanError(`invalid consumer address "${consumer}": expected a Stellar G... account`);
+    }
+    if (!Number.isInteger(start) || start < 0) {
+      throw new SorobanError(`start must be a non-negative integer, got ${start}`);
+    }
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new SorobanError(`limit must be a positive integer, got ${limit}`);
+    }
+    const retval = await this.simulate('get_consumer_leases', [
+      new Address(consumer).toScVal(),
+      nativeToScVal(start, { type: 'u32' }),
+      nativeToScVal(limit, { type: 'u32' }),
+    ]);
+    const native = scValToNative(retval);
+    if (!Array.isArray(native)) {
+      throw new SorobanError('get_consumer_leases did not return a Vec<u64>');
+    }
+    return native.map((entry) => parseLeaseId(String(entry)).toString());
   }
 
   /** Price of `calls` calls on `service`, in token smallest units. */
@@ -918,24 +877,46 @@ export class SorobanClient {
 
   private async awaitTransaction(hash: string): Promise<rpc.Api.GetTransactionResponse> {
     let lastStatus: string = 'NOT_FOUND';
-    for (let attempt = 0; attempt < this.txPollAttempts; attempt += 1) {
-      const start = performance.now();
-      const result = await this.server.getTransaction(hash);
-      lastStatus = result.status;
-      this.logger.debug(
-        `rpc getTransaction attempt ${attempt + 1}/${this.txPollAttempts} status=${result.status} in ${elapsedMs(start)}ms`,
-      );
-      if (
-        result.status === rpc.Api.GetTransactionStatus.SUCCESS ||
-        result.status === rpc.Api.GetTransactionStatus.FAILED
-      ) {
-        return result;
+    // Scoped signal handler: lets a user interrupt a slow wait and learn the
+    // transaction hash instead of seeing a raw stack trace. Any previously
+    // registered SIGINT listeners are suspended for the duration of the wait
+    // and restored in `finally` so a single SIGINT is only handled once.
+    const previousListeners = process.listeners('SIGINT');
+    process.removeAllListeners('SIGINT');
+    let interruptResolve: (() => void) | undefined;
+    const interrupt = new Promise<void>((resolve) => {
+      interruptResolve = resolve;
+    });
+    const onSignal = () => {
+      interruptResolve?.();
+    };
+    process.once('SIGINT', onSignal);
+    try {
+      for (let attempt = 0; attempt < this.txPollAttempts; attempt += 1) {
+        const start = performance.now();
+        const result = await this.server.getTransaction(hash);
+        lastStatus = result.status;
+        this.logger.debug(
+          `rpc getTransaction attempt ${attempt + 1}/${this.txPollAttempts} status=${result.status} in ${elapsedMs(start)}ms`,
+        );
+        if (
+          result.status === rpc.Api.GetTransactionStatus.SUCCESS ||
+          result.status === rpc.Api.GetTransactionStatus.FAILED
+        ) {
+          return result;
+        }
+        if (attempt < this.txPollAttempts - 1) {
+          const outcome = await interruptibleSleep(this.txPollIntervalMs, interrupt);
+          if (outcome === 'interrupted') {
+            throw new TransactionInterruptedError(hash);
+          }
+        }
       }
-      if (attempt < this.txPollAttempts - 1) {
-        await this.sleep(this.txPollIntervalMs);
-      }
+      throw new SorobanError(`timed out waiting for transaction ${hash} (last status: ${lastStatus})`);
+    } finally {
+      process.removeListener('SIGINT', onSignal);
+      for (const listener of previousListeners) process.on('SIGINT', listener);
     }
-    throw new SorobanError(`timed out waiting for transaction ${hash} (last status: ${lastStatus})`);
   }
 }
 
