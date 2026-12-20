@@ -14,8 +14,6 @@ import {
   formatTokenAmount,
   mergeEnv,
   parseConsumerSecret,
-  resolveConsumerSecret,
-  quoteCommand,
   selectLease,
   quoteEnvValue,
   SessionStoreError,

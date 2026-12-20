@@ -64,13 +64,12 @@ export interface EnvArgs {
   service: string;
   file: string;
   json: boolean;
-  quiet?: boolean | undefined;
   lease?: string;
   /** Remove the KeyLease-managed keys from `file` instead of writing them. */
   unset?: boolean;
   /** Emit `export KEY=value` assignments instead of bare `KEY=value`. */
   export?: boolean;
-  quiet?: boolean;
+  quiet?: boolean | undefined;
 }
 
 export interface QuoteArgs extends NetworkArgs {
@@ -111,6 +110,7 @@ export class SessionStoreError extends Error {
     code: 'missing' | 'corrupt' | 'unreadable' | 'locked',
     path: string,
   ) {
+    let message: string;
     if (code === 'locked') {
       message =
         `Cannot write session store at ${path}: locked. Another keylease process holds ` +
@@ -125,6 +125,7 @@ export class SessionStoreError extends Error {
             : 'Check file permissions and try again.';
       message = `Cannot read session store at ${path}: ${code}. ${guidance}`;
     }
+    super(message);
     this.code = code;
     this.name = 'SessionStoreError';
   }

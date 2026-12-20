@@ -7,10 +7,10 @@ import {
   type LeaseSession,
   type SessionStore,
 } from './lease.js';
-import { CliError } from '../errors.js';
 import type { CliIo } from '../index.js';
 
 export const SESSION_EXPORT_VERSION = 1;
+export const SESSIONS_SCHEMA_VERSION = 1;
 export const REDACTED_TOKEN = 'kls1.<redacted>';
 
 export interface SessionsArgs {

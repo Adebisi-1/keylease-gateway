@@ -8,10 +8,11 @@ import {
   importSessionsCommand,
   REDACTED_TOKEN,
   SESSION_EXPORT_VERSION,
+  SESSIONS_SCHEMA_VERSION,
   sessionsCommand,
   type SessionExportEnvelope,
 } from './sessions.js';
-import { run, type CliIo } from '../index.js';
+import { parseArgv, run, type CliIo } from '../index.js';
 
 const NOW = 1_700_000_000;
 

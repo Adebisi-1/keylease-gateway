@@ -41,7 +41,6 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--json': 'machine-readable JSON output',
   '--quiet': 'suppress human-readable success output',
   '--verbose': 'print debug diagnostics to stderr',
-  '--quiet': 'suppress human-readable success output',
   '--fee': 'transaction fee in stroops',
   '--timeout': 'transaction timeout in seconds',
   '--help': 'show help',
@@ -159,6 +158,16 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     name: 'sessions',
     summary: 'List, prune or forget locally stored leases',
     flags: ['--prune', '--remove', '--json', '--help'],
+  },
+  {
+    name: 'export-sessions',
+    summary: 'Export stored sessions to a secure JSON file',
+    flags: ['--include-tokens', '--output', '--json', '--help'],
+  },
+  {
+    name: 'import-sessions',
+    summary: 'Import sessions from a validated JSON file',
+    flags: ['--file', '--replace', '--json', '--help'],
   },
   {
     name: 'services',

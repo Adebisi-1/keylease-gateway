@@ -205,7 +205,7 @@ sequenceDiagram
 
 Use Bash, Node ≥20.11 and the repository's pinned pnpm. Start in the repository
 root with a **funded testnet consumer account**; get test XLM from
-[Friendbot](https://friendbot.stellar.org/). The address below comes from
+[Friendbot API documentation](https://github.com/stellar/friendbot#api-usage). The address below comes from
 [`deployments.json`](./deployments.json). Never paste a real seed into this
 README, a terminal recording, or a command argument. `read -s` hides the prompt
 and `--secret -` reads the seed from stdin. Leave shell tracing (`set -x`) off.
