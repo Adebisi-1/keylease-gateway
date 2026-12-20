@@ -78,7 +78,7 @@ repository root.
 | Contract build | `pnpm contract:build` | Builds the Soroban contract with `stellar contract build` |
 | End-to-end test | `pnpm test:e2e` | Runs the scripted proxy flow against a simulated Soroban network |
 | Testnet deployment | `pnpm deploy:testnet` | Deploys and initializes contracts and demo state on Stellar Testnet; this performs real network transactions |
-| Commit message check | `printf '%s\\n' "docs: explain local development" | pnpm commitlint` | Validates a Conventional Commits message |
+| Commit message check | `pnpm commitlint --from HEAD~1 --to HEAD` | Validates the latest commit message against Conventional Commits rules |
 
 For a normal TypeScript-only change, run:
 
