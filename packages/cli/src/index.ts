@@ -36,17 +36,7 @@ import {
   type WhoamiArgs,
   type WhoamiDeps,
 } from './commands/config.js';
-import {
-  exportSessionsCommand,
-  importSessionsCommand,
-  sessionsCommand,
-  type ExportSessionsArgs,
-  type ExportSessionsDeps,
-  type ImportSessionsArgs,
-  type ImportSessionsDeps,
-  type SessionsArgs,
-  type SessionsDeps,
-} from './commands/sessions.js';
+import { sessionsCommand, type SessionsArgs, type SessionsDeps } from './commands/sessions.js';
 import {
   servicesCommand,
   DEFAULT_SERVICES_LIMIT,
@@ -112,6 +102,8 @@ export type CommandName =
   | 'whoami'
   | 'config'
   | 'sessions'
+  | 'services'
+  | 'set-service-active'
   | 'completions'
   | 'doctor';
 
@@ -129,6 +121,8 @@ export type Invocation =
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'config'; args: ConfigArgs }
   | { command: 'sessions'; args: SessionsArgs }
+  | { command: 'services'; args: ServicesArgs }
+  | { command: 'set-service-active'; args: SetServiceActiveArgs }
   | { command: 'doctor'; args: DoctorArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
@@ -144,6 +138,8 @@ export interface RunDeps {
   whoami?: WhoamiDeps;
   configCommand?: ConfigCommandDeps;
   sessions?: SessionsDeps;
+  services?: ServicesDeps;
+  setServiceActive?: SetServiceActiveDeps;
   doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
@@ -554,6 +550,9 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       const secret = optionalString(values, 'secret');
       const calls = requirePositiveInt(values, 'calls');
       const duration = requireDuration(values);
+      const service = serviceFrom(values, options);
+      requireValidService(service);
+      const indexTimeoutMs = parseIndexTimeoutMs(values);
       if (calls > MAX_CALLS) {
         throw new CliError(`--calls cannot exceed ${MAX_CALLS}, got ${calls}`, 'invalid_option');
       }
@@ -597,6 +596,8 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           },
         };
       }
+      const service = serviceFrom(values, options);
+      requireValidService(service);
       return {
         command: 'quote',
         args: {
@@ -1049,7 +1050,6 @@ const OPTIONS: readonly OptionRow[] = [
 const FLAG_WIDTH = Math.max(...OPTIONS.map(({ flag }) => flag.length));
 // 2-space indent + flag column + 1 gap space before the description.
 const OPTION_DESCRIPTION_START = FLAG_WIDTH + 3;
-const OPTION_DESCRIPTION_WIDTH = WRAP_WIDTH - OPTION_DESCRIPTION_START;
 
 export const consoleIo: CliIo = {
   out(line = ''): void {
@@ -1127,9 +1127,9 @@ export async function run(
   const io: CliIo = quiet && !json ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
 
   let invocation: Invocation;
-  let environment: Record<string, string | undefined> = deps.environment ?? process.env;
-  let configFile: KeyleaseConfigFile | undefined = deps.config;
-  let explicitFlags: InvocationFlags = {};
+  const environment: Record<string, string | undefined> = deps.environment ?? process.env;
+  const configFile: KeyleaseConfigFile | undefined = deps.config;
+  const explicitFlags: InvocationFlags = {};
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
@@ -1214,6 +1214,13 @@ export async function run(
         });
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'services':
+        return await servicesCommand(invocation.args, io, { logger, ...deps.services });
+      case 'set-service-active':
+        return await setServiceActiveCommand(invocation.args, io, {
+          logger,
+          ...deps.setServiceActive,
+        });
       case 'doctor':
         return await doctorCommand(invocation.args, io, {
           cwd: deps.cwd,
