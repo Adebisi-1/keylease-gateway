@@ -1,4 +1,4 @@
-import { BASE_FEE, Keypair, nativeToScVal, type Transaction } from '@stellar/stellar-sdk';
+import { BASE_FEE, Keypair, nativeToScVal, rpc, xdr, type Transaction } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
