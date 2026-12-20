@@ -966,7 +966,10 @@ fn pending_gateway_uses_instance_storage_like_pending_admin() {
 
     h.client.accept_gateway();
     let pending: Option<Address> = h.env.as_contract(&h.contract_id, || {
-        h.env.storage().instance().get(&crate::DataKey::PendingGateway)
+        h.env
+            .storage()
+            .instance()
+            .get(&crate::DataKey::PendingGateway)
     });
     assert_eq!(pending, None);
     assert_eq!(h.client.get_config().gateway, next);
