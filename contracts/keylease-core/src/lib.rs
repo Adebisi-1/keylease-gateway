@@ -482,6 +482,56 @@ impl KeyleaseCore {
         Ok(())
     }
 
+    /// Admin-only: nominate a new gateway that must accept the handover.
+    ///
+    /// The proposal does not change the active gateway. The nominee must call
+    /// `accept_gateway` before the new account can commit quota.
+    pub fn propose_gateway(env: Env, new_gateway: Address) -> Result<(), Error> {
+        let config = load_config(&env)?;
+        config.admin.require_auth();
+        if new_gateway == config.admin {
+            return Err(Error::SameAdminAndGateway);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingGateway, &new_gateway);
+        bump_instance_ttl(&env);
+        env.events().publish(
+            (
+                Symbol::new(&env, "gateway_proposed"),
+                config.admin,
+                new_gateway,
+            ),
+            (1u32, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Pending gateway only: accept the proposed handover.
+    ///
+    /// Rejects a nominee that has since become the admin, preserving the
+    /// separation between the admin and the account that commits quota.
+    pub fn accept_gateway(env: Env) -> Result<(), Error> {
+        let mut config = load_config(&env)?;
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingGateway)
+            .ok_or(Error::Unauthorized)?;
+        pending.require_auth();
+        if pending == config.admin {
+            return Err(Error::SameAdminAndGateway);
+        }
+        config.gateway = pending.clone();
+        env.storage().instance().remove(&DataKey::PendingGateway);
+        store_config(&env, &config);
+        env.events().publish(
+            (Symbol::new(&env, "gateway_changed"), pending),
+            (1u32, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
     /// Admin-only: replace this contract's wasm with `new_wasm_hash`.
     ///
     /// The contract address, its instance storage (config, pending admin) and
