@@ -41,7 +41,6 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--json': 'machine-readable JSON output',
   '--quiet': 'suppress human-readable success output',
   '--verbose': 'print debug diagnostics to stderr',
-  '--quiet': 'suppress human-readable success output',
   '--fee': 'transaction fee in stroops',
   '--timeout': 'transaction timeout in seconds',
   '--help': 'show help',
