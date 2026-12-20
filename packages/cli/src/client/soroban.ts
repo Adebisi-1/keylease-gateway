@@ -238,6 +238,48 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const MAX_RPC_ATTEMPTS = 5;
+const INITIAL_RETRY_DELAY_MS = 100;
+const MAX_RETRY_DELAY_MS = 1_000;
+
+function retryDelay(error: unknown, attempt: number): number {
+  const retryAfter = error && typeof error === 'object' && 'retryAfter' in error
+    ? (error as { retryAfter?: unknown }).retryAfter
+    : undefined;
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0) {
+    return Math.min(retryAfter * 1_000, 30_000);
+  }
+  if (typeof retryAfter === 'string') {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1_000, 30_000);
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return Math.min(Math.max(0, date - Date.now()), 30_000);
+  }
+  return Math.min(INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS);
+}
+
+function isRetryableRpcError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const status = error && typeof error === 'object' && 'status' in error
+    ? Number((error as { status?: unknown }).status)
+    : undefined;
+  if (status !== undefined && Number.isFinite(status)) {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return /timeout|timed out|network|socket|fetch failed|econnreset|econnrefused|enotfound|temporar/i.test(error.message);
+}
+
+async function withRetry<T>(operation: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= MAX_RPC_ATTEMPTS || !isRetryableRpcError(error)) throw error;
+      await sleep(retryDelay(error, attempt));
+    }
+  }
+}
+
 /**
  * Sleeps for `ms` milliseconds, but resolves early with `'interrupted'` if the
  * `interrupt` promise resolves first (e.g. a SIGINT was received). The
