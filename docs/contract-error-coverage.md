@@ -31,6 +31,7 @@ unreachable; that decision is also recorded immediately above the Rust test.
 | 17 | `InvalidService` | register_service with empty id |
 | 18 | `SameAdminAndGateway` | init with identical admin/gateway |
 | 19 | `Paused` | create_lease after set_paused(true) |
+| 20 | `SameWasmHash` | upgrade twice with the same wasm hash |
 
 Run the real contract and cross-language checks from the repository root:
 

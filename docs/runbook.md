@@ -824,7 +824,9 @@ an aborted connection). Nothing is refunded.
 ## 6. Watching contract upgrades
 
 `upgrade(new_wasm_hash)` swaps the contract's code in place and publishes one
-`contract_updated` event in the same invocation:
+`contract_updated` event in the same invocation. Calling `upgrade` with the
+already-installed wasm hash fails with `Error::SameWasmHash` (`#20`) without
+emitting `contract_updated`:
 
 | Part | Value |
 | --- | --- |
