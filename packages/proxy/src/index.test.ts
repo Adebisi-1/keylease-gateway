@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_INCOMING_REQUEST_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
   MAX_CACHE_TTL_MS,
   MAX_QUOTA_BATCH,
@@ -67,6 +68,7 @@ describe('resolveConfig inbound timeouts', () => {
   it('defaults keep-alive and request timeouts', () => {
     const config = resolveConfig(base);
     expect(config.keepAliveTimeoutMs).toBe(DEFAULT_KEEP_ALIVE_TIMEOUT_MS);
+    expect(config.requestTimeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
     expect(config.incomingRequestTimeoutMs).toBe(DEFAULT_INCOMING_REQUEST_TIMEOUT_MS);
   });
 
@@ -162,5 +164,20 @@ describe('resolveConfig CORS allowlists', () => {
     expect(
       resolveConfig({ ...base, KEYLEASE_CORS_MAX_AGE_SECONDS: '0' }).cors.maxAgeSeconds,
     ).toBe(0);
+  });
+});
+
+describe('resolveConfig KEYLEASE_PROBLEM_JSON', () => {
+  it('defaults to false', () => {
+    expect(resolveConfig({ KEYLEASE_UPSTREAM_URL: 'https://api.example.com' }).problemJson).toBe(false);
+  });
+
+  it('enables problem+json when true', () => {
+    expect(
+      resolveConfig({
+        KEYLEASE_UPSTREAM_URL: 'https://api.example.com',
+        KEYLEASE_PROBLEM_JSON: 'true',
+      }).problemJson,
+    ).toBe(true);
   });
 });

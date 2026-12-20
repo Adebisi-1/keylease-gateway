@@ -34,7 +34,7 @@ export READ_ONLY_SOURCE=GAVJ74TDCV5EUG3TQEBUBQLIFPY7WUM6TRVJMH5VMEB5CCYZTHDHSXGE
 ```
 
 `stellar` is [stellar-cli](https://github.com/stellar/stellar-cli) ≥ 25.2 (the
-version this repository requires to build the contract; CI installs 28.1.0).
+version this repository requires to build the contract; CI installs 30.0.1).
 `keylease` means `node packages/cli/dist/index.js` after `pnpm build`.
 
 ---
@@ -643,23 +643,39 @@ stellar keys add admin-ops --secret-key
 
 ### 4.3 Perform the rotation
 
-1. Point the contract at the new gateway (admin-signed, on-chain):
+Use the two-step handover so a typo in the new address cannot stop quota
+commits. The immediate admin-only `set_gateway` entry point still exists, but
+the two-step path is the default.
+
+1. Nominate the new gateway (admin-signed, on-chain). Nothing changes yet:
 
    ```bash
    stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
-     --source-account admin-ops -- set_gateway --gateway "$NEW_GATEWAY_PUBLIC_KEY"
+     --source-account admin-ops -- propose_gateway --new_gateway "$NEW_GATEWAY_PUBLIC_KEY"
    ```
 
-2. Confirm it landed by reading, not by the command's output:
+   The contract emits `gateway_proposed`. The admin address is rejected with
+   `Error(Contract, #18)`.
+
+2. The new gateway accepts the handover (new-key-signed, on-chain):
+
+   ```bash
+   stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
+     --source-account new-gateway -- accept_gateway
+   ```
+
+   The contract emits `gateway_changed` and clears the pending slot.
+
+3. Confirm it landed by reading, not by the command's output:
 
    ```bash
    stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
      --send=no --source-account "$READ_ONLY_SOURCE" -- get_config
    ```
 
-   `gateway` must be the new address. The contract also emits a `gateway` event.
+   `gateway` must be the new address.
 
-3. Update `KEYLEASE_GATEWAY_SECRET` in the secret store and roll the proxy with
+4. Update `KEYLEASE_GATEWAY_SECRET` in the secret store and roll the proxy with
    the graceful procedure in [§5](#5-restarting-without-losing-calls). From
    step 1 until the last instance is restarted, every `use_call` is rejected
    with `Error(Contract, #14)` and logged as
@@ -689,11 +705,12 @@ Rollback differs by layer — be precise in the incident record:
 * **Configuration rollback** (restore the previous `KEYLEASE_GATEWAY_SECRET`
   and restart) only restores the ability to commit if the on-chain gateway is
   *still* the old address. It is the right rollback when the new key was bad
-  before `set_gateway` landed, or when `set_gateway` itself failed.
+  before `accept_gateway` (or `set_gateway`) landed, or when it failed. A
+  pending proposal alone changes nothing; overwrite it or let it expire.
 * **On-chain rollback** is a second on-chain change: after a successful
-  `set_gateway`, the contract only accepts the new gateway, so restoring an old
-  environment variable changes nothing. To go back you must call
-  `set_gateway` again with the old address, signed by the admin — another
+  `accept_gateway` (or `set_gateway`), the contract only accepts the new
+  gateway, so restoring an old environment variable changes nothing. To go
+  back you must rotate again to the old address, signed by the admin — another
   transaction, another failure window, and a decision that needs the same
   authority as the forward change.
 * **Compromised key**: rotate forward to a *new* key, never back to the
@@ -852,3 +869,81 @@ After an upgrade:
 
 The per-request upstream timeout (15 s) is a `buildProxyServer` option, not an
 environment variable in this version.
+
+
+## Two proxy replicas and global quota
+
+Pin both proxies and the CLI to the **same tested release/commit** and check
+the contract ABI/version before adding a second replica. An image tag is not a
+substitute for a compatible deployment. Each process computes
+`max(local_calls, on_chain_calls_used)`; those local counters are neither
+summed nor atomically shared. With ten calls remaining, two replicas may each
+serve ten before either observes the other's batch. Sticky routing keeps one
+lease on one process during normal operation, but failover and restarts reopen
+that window. Restarts lose local counters and crashes lose uncommitted batches.
+
+With a registered gateway secret, each process eventually flushes to the same
+on-chain counter (defaults: 50 calls / 10 seconds). A read cache can delay what
+the other replica sees for another 30 seconds. Requeued ambiguous submissions
+can double-count; an unavailable RPC is not evidence that a commit failed on
+chain. Check transaction results before manual reconciliation and avoid
+committing the same calls twice. Without the registered gateway secret,
+replicas never reconcile served calls on chain at all.
+
+For a smaller visibility window on **both** replicas, start with:
+
+```bash
+export KEYLEASE_QUOTA_BATCH=1
+export KEYLEASE_QUOTA_FLUSH_MS=1000
+export KEYLEASE_CACHE_TTL_MS=1000
+# Inject the registered KEYLEASE_GATEWAY_SECRET using your secret manager.
+```
+
+These settings increase transactions/RPC reads and reduce batching efficiency;
+monitor fees, RPC capacity, retries and pending counts. They do **not** enforce
+a strict global limit under concurrent requests, crashes or stale RPC replies.
+Strict shared quotas need an atomic coordinator/reservation scheme and durable
+reconciliation (or one authoritative process per lease with controlled failover).
+The current proxy has no such shared coordinator. See
+[batching and reconciliation](../README.md#quota-batching-and-on-chain-reconciliation)
+and [quota drift recovery](#3-quota-drift-and-crash-recovery) before scaling.
+
+## Browser CORS preflight troubleshooting
+
+A browser sends `OPTIONS` before a cross-origin request carrying Authorization.
+Preflight must reach the proxy unauthenticated: it supplies the **names** of
+future headers, not a bearer token. The proxy handles a valid preflight before
+lease verification, quota consumption and upstream forwarding. Test the same
+origin, method and headers the browser requests:
+
+```bash
+curl --include --request OPTIONS http://127.0.0.1:8080/v1/weather \
+  -H 'Origin: https://app.example.com' \
+  -H 'Access-Control-Request-Method: GET' \
+  -H 'Access-Control-Request-Headers: authorization,content-type'
+```
+
+For that origin, configure and restart the proxy:
+
+```bash
+export KEYLEASE_CORS_ALLOWED_ORIGINS=https://app.example.com
+export KEYLEASE_CORS_ALLOWED_HEADERS=authorization,content-type,x-request-id
+```
+
+Success is **204 plus matching Access-Control-Allow-Origin** and an
+Access-Control-Allow-Headers value containing every requested header. Inspect
+Access-Control-Allow-Methods too. Status 204 by itself is insufficient: a denied
+origin receives no allow-origin header, so the browser still blocks it. Use the
+exact scheme/host/port; avoid path suffixes. Responses vary on Origin and the
+default preflight cache max-age is 600 seconds, so clear the browser cache when
+changing configuration. Credentialed CORS requires explicit allowed origins;
+a wildcard is not a credentialed-origin policy.
+
+An OPTIONS request missing Origin or Access-Control-Request-Method is not a
+browser preflight and can fall through to normal authentication. Confirm the
+load balancer forwards OPTIONS and the CORS headers. A successful preflight
+does not authenticate the subsequent GET; send its bearer token normally.
+Browser `KEYLEASE_CORS_ALLOWED_HEADERS` controls what JavaScript may send;
+`KEYLEASE_FORWARD_HEADERS` controls which headers the upstream receives and is
+a separate trust boundary. See the full
+[proxy configuration table](../README.md#proxy-configuration).
