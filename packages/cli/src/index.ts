@@ -1047,7 +1047,6 @@ const OPTIONS: readonly OptionRow[] = [
   },
 ];
 
-const FLAG_WIDTH = Math.max(...OPTIONS.map(({ flag }) => flag.length));
 
 export const consoleIo: CliIo = {
   out(line = ''): void {
