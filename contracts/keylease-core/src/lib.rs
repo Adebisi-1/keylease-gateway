@@ -59,6 +59,8 @@ pub const MAX_SERVICE_LEN: u32 = 64;
 pub const MAX_PRICE_PER_CALL: i128 = 1_000_000_000_000;
 /// Maximum number of IDs accepted by one `settle_many` call.
 pub const MAX_SETTLE_BATCH: u32 = 50;
+/// Maximum number of IDs accepted by one `revoke_many` call.
+pub const MAX_REVOKE_BATCH: u32 = 50;
 /// Largest batch accepted by `get_leases`.
 /// Requests above this limit return `BatchTooLarge` instead of growing
 /// transaction read costs with the caller's input.
@@ -92,7 +94,7 @@ pub enum Error {
     Unauthorized = 14,
     /// `create_lease` was called with the contract itself as consumer.
     InvalidConsumer = 15,
-    /// `settle_many` was called with more IDs than `MAX_SETTLE_BATCH`.
+    /// `settle_many`, `revoke_many`, or `get_leases` was called with more IDs than its batch limit.
     BatchTooLarge = 16,
     /// Service id is empty, longer than `MAX_SERVICE_LEN` or has a byte
     /// outside `[A-Za-z0-9._-]`.
@@ -101,6 +103,8 @@ pub enum Error {
     SameAdminAndGateway = 18,
     /// `create_lease` while the admin has paused new leases.
     Paused = 19,
+    /// `upgrade` was called with the wasm hash already installed.
+    SameWasmHash = 20,
 }
 
 #[contracttype]
@@ -156,6 +160,8 @@ pub struct Lease {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     Config,
+    /// Wasm hash installed by the latest successful `upgrade` (`BytesN<32>`).
+    CurrentWasmHash,
     /// Admin nominated by the current admin, awaiting `accept_admin`.
     PendingAdmin,
     /// Gateway nominated by the current admin, awaiting `accept_gateway`.
@@ -200,6 +206,48 @@ fn calculate_payout(
         return Err(Error::InvalidAmount);
     }
     Ok((payable, refund))
+}
+
+fn ensure_settleable(env: &Env, lease: &Lease) -> Result<(), Error> {
+    if lease.settled {
+        return Err(Error::AlreadySettled);
+    }
+    let expired = lease.expires_at <= env.ledger().timestamp();
+    let exhausted = lease.calls_used >= lease.calls_limit;
+    if lease.active && !expired && !exhausted {
+        return Err(Error::LeaseNotSettleable);
+    }
+    Ok(())
+}
+
+fn execute_revoke(env: &Env, config: &Config, mut lease: Lease) -> Result<Lease, Error> {
+    if lease.settled {
+        return Err(Error::AlreadySettled);
+    }
+    let (payable, refund) =
+        calculate_payout(lease.price_paid, lease.calls_used, lease.calls_limit)?;
+    let token_client = token::Client::new(env, &config.token);
+    let contract_address = env.current_contract_address();
+
+    if payable > 0 {
+        token_client.transfer(&contract_address, &lease.provider, &payable);
+    }
+    if refund > 0 {
+        token_client.transfer(&contract_address, &lease.consumer, &refund);
+    }
+
+    lease.active = false;
+    lease.settled = true;
+    store_lease(env, &lease);
+    env.events().publish(
+        (
+            Symbol::new(env, "lease_revoked"),
+            lease.consumer.clone(),
+            lease.id,
+        ),
+        refund,
+    );
+    Ok(lease)
 }
 
 #[contract]
@@ -496,11 +544,27 @@ impl KeyleaseCore {
     ///
     /// Only a plain wasm hash is accepted: executable references are not, so
     /// an upgrade can never hand control of the code to another account.
+    ///
+    /// Rejects `new_wasm_hash` with `Error::SameWasmHash` if it matches the
+    /// hash already installed by a previous `upgrade`, without mutating
+    /// storage or emitting `contract_updated`.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
         let config = load_config(&env)?;
         config.admin.require_auth();
+        if env
+            .storage()
+            .instance()
+            .get::<_, BytesN<32>>(&DataKey::CurrentWasmHash)
+            .as_ref()
+            == Some(&new_wasm_hash)
+        {
+            return Err(Error::SameWasmHash);
+        }
         env.deployer()
             .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
+        env.storage()
+            .instance()
+            .set(&DataKey::CurrentWasmHash, &new_wasm_hash);
         let mut data: Map<Symbol, Val> = Map::new(&env);
         data.set(
             Symbol::new(&env, "new_wasm_hash"),
@@ -755,36 +819,40 @@ impl KeyleaseCore {
 
     /// Consumer-only: end a lease early, pay for used calls, and refund the rest.
     pub fn revoke(env: Env, lease_id: u64) -> Result<Lease, Error> {
-        let mut lease = load_lease(&env, lease_id)?;
+        let lease = load_lease(&env, lease_id)?;
         lease.consumer.require_auth();
-        if lease.settled {
-            return Err(Error::AlreadySettled);
-        }
         let config = load_config(&env)?;
-        let (payable, refund) =
-            calculate_payout(lease.price_paid, lease.calls_used, lease.calls_limit)?;
-        let token_client = token::Client::new(&env, &config.token);
-        let contract_address = env.current_contract_address();
+        execute_revoke(&env, &config, lease)
+    }
 
-        if payable > 0 {
-            token_client.transfer(&contract_address, &lease.provider, &payable);
+    /// Consumer-only: revoke at most `MAX_REVOKE_BATCH` (50) leases atomically.
+    ///
+    /// Requires `consumer.require_auth()` once for the entire batch.
+    /// Fails atomically (rolling back all transfers, state updates, and events)
+    /// with `Error::BatchTooLarge` if `lease_ids.len() > MAX_REVOKE_BATCH`,
+    /// `Error::LeaseNotFound` if any id is missing, `Error::Unauthorized` if
+    /// any lease is owned by a different consumer, or `Error::AlreadySettled`
+    /// if any lease is already settled (including duplicate ids in the batch).
+    /// Emits one `lease_revoked` event per revoked lease.
+    pub fn revoke_many(
+        env: Env,
+        consumer: Address,
+        lease_ids: Vec<u64>,
+    ) -> Result<Vec<Lease>, Error> {
+        if lease_ids.len() > MAX_REVOKE_BATCH {
+            return Err(Error::BatchTooLarge);
         }
-        if refund > 0 {
-            token_client.transfer(&contract_address, &lease.consumer, &refund);
+        consumer.require_auth();
+        let config = load_config(&env)?;
+        let mut revoked = Vec::new(&env);
+        for lease_id in lease_ids.iter() {
+            let lease = load_lease(&env, lease_id)?;
+            if lease.consumer != consumer {
+                return Err(Error::Unauthorized);
+            }
+            revoked.push_back(execute_revoke(&env, &config, lease)?);
         }
-
-        lease.active = false;
-        lease.settled = true;
-        store_lease(&env, &lease);
-        env.events().publish(
-            (
-                Symbol::new(&env, "lease_revoked"),
-                lease.consumer.clone(),
-                lease_id,
-            ),
-            refund,
-        );
-        Ok(lease)
+        Ok(revoked)
     }
 
     /// Stored consumer only: release an expired lease and return its refund.
@@ -802,14 +870,7 @@ impl KeyleaseCore {
     // paid for consumed calls, the consumer gets the remainder back.
     pub fn settle(env: Env, lease_id: u64) -> Result<Lease, Error> {
         let mut lease = load_lease(&env, lease_id)?;
-        if lease.settled {
-            return Err(Error::AlreadySettled);
-        }
-        let expired = lease.expires_at <= env.ledger().timestamp();
-        let exhausted = lease.calls_used >= lease.calls_limit;
-        if lease.active && !expired && !exhausted {
-            return Err(Error::LeaseNotSettleable);
-        }
+        ensure_settleable(&env, &lease)?;
 
         let config = load_config(&env)?;
         let token_client = token::Client::new(&env, &config.token);
@@ -839,6 +900,21 @@ impl KeyleaseCore {
         Ok(lease)
     }
 
+    /// Preview `(payable, refund)` for a settleable lease without moving tokens.
+    ///
+    /// Enforces the exact same eligibility checks and `calculate_payout` math as
+    /// `settle`, returning `LeaseNotFound`, `AlreadySettled`, or
+    /// `LeaseNotSettleable` when the lease cannot currently be settled.
+    ///
+    /// This view is advisory: ledger time (`expires_at`), `calls_used` (via
+    /// `use_call`), or settlement/revocation state can change between simulation
+    /// and transaction submission.
+    pub fn settle_preview(env: Env, lease_id: u64) -> Result<(i128, i128), Error> {
+        let lease = load_lease(&env, lease_id)?;
+        ensure_settleable(&env, &lease)?;
+        calculate_payout(lease.price_paid, lease.calls_used, lease.calls_limit)
+    }
+
     /// Permissionless: settle at most 50 expired or exhausted leases atomically.
     // Permissionless: settle a batch of expired or exhausted leases.
     //
@@ -865,6 +941,16 @@ impl KeyleaseCore {
     // Live lease state.
     pub fn get_lease(env: Env, lease_id: u64) -> Result<Lease, Error> {
         load_lease(&env, lease_id)
+    }
+
+    /// Return `true` if `lease_id` is stored in persistent storage.
+    ///
+    /// Unlike `get_lease`, this does not deserialize the `Lease`, never returns
+    /// `Error::LeaseNotFound`, and does not extend the entry's storage TTL.
+    /// Settled and revoked leases remain in persistent storage and still return
+    /// `true`.
+    pub fn lease_exists(env: Env, lease_id: u64) -> bool {
+        env.storage().persistent().has(&DataKey::Lease(lease_id))
     }
 
     /// Loads several leases in request order.
