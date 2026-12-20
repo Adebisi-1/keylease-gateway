@@ -1082,7 +1082,6 @@ export async function run(
   let invocation: Invocation;
   const environment: Record<string, string | undefined> = deps.environment ?? process.env;
   const configFile: KeyleaseConfigFile | undefined = deps.config;
-  let explicitFlags: InvocationFlags = {};
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
@@ -1118,7 +1117,7 @@ export async function run(
     throw error;
   }
 
-  explicitFlags = invocationFlags(invocation);
+  const explicitFlags = invocationFlags(invocation);
   logger.debug(`command=${invocation.command}`);
   if ('args' in invocation && 'network' in invocation.args) {
     const { network, rpc, contract } = invocation.args;
