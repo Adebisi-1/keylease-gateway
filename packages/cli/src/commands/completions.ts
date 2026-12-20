@@ -155,6 +155,16 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     flags: ['--prune', '--remove', '--json', '--help'],
   },
   {
+    name: 'export-sessions',
+    summary: 'Export stored sessions to a secure JSON file',
+    flags: ['--include-tokens', '--output', '--json', '--help'],
+  },
+  {
+    name: 'import-sessions',
+    summary: 'Import sessions from a validated JSON file',
+    flags: ['--file', '--replace', '--json', '--help'],
+  },
+  {
     name: 'services',
     summary: 'List registered services and their price per call',
     flags: ['--start', '--limit', '--network', '--rpc', '--contract', '--json', '--help'],
