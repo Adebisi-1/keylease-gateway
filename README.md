@@ -411,6 +411,7 @@ remains parseable; success JSON is written to stdout.
 | `keylease status --token <token>` | Verifies a session token offline |
 | `keylease status --token <token> --check-chain [--json]` | Also checks the referenced lease's on-chain active state, consumer, and remaining quota |
 | `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
+| `keylease decode-token <token> [--json]` | Prints a session token's payload claims offline without verifying the signature; output is labelled unverified and never includes the signature or raw token |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status; `--json` uses the versioned `{ schemaVersion: 1, sessions: [...] }` envelope |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
 | `keylease doctor [--network <name>] [--rpc <url>] [--contract <id>] [--json]` | Checks config resolution and session-store health offline; when a network setting is explicitly configured, also checks Soroban RPC reachability and contract existence. Exits 1 if any check fails |
@@ -789,6 +790,8 @@ converted to v2 on first read. The migration is transparent and saves in v2 form
 **Git-ignored:** `.keylease/sessions.json` contains sensitive session tokens and
 is git-ignored. Never commit it or share the tokens with untrusted parties.
 ### Configuration file
+
+For the complete `.keyleaserc.json` schema, per-key types and environment equivalents, defaults, precedence, examples, and validation errors, see the [CLI configuration file guide](./docs/config-file.md).
 
 `keylease` reads an optional `.keyleaserc.json` from the working directory once
 per invocation; a missing file is ignored. CI jobs and teams can check one in
@@ -1310,6 +1313,10 @@ keylease-gateway/
 ├── README.md
 └── CONTRIBUTING.md
 ```
+
+For a command-first walkthrough covering prerequisites, workspace scripts, tests,
+and running the proxy against a local or Testnet contract, see the
+[local development guide](./docs/development.md).
 
 ## Development
 

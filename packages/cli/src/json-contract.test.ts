@@ -40,6 +40,10 @@ export const JSON_SCHEMAS: Record<string, JsonSchema> = {
     checks: 'object',
     lease: ['object', 'null'],
   },
+  decode: {
+    unverified: 'boolean',
+    claims: { lease_id: 'string', consumer: 'string', iat: 'number', exp: 'number' },
+  },
   sessions: {
     schemaVersion: 'number',
     sessions: 'array',
