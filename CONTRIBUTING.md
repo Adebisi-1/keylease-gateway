@@ -9,6 +9,10 @@ workspace plus the Soroban contract the whole system runs on:
 | `@keylease/cli`        | Developer CLI: prepays leases, mints session tokens, settles        |
 | `@keylease/proxy`      | Edge reverse proxy: verifies leases, commits quota, gates the API   |
 
+For a focused, command-first walkthrough of installing dependencies, running
+workspace checks, and starting the proxy locally, see the
+[local development guide](./docs/development.md).
+
 ## Getting started
 
 ```bash

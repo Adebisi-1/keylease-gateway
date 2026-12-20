@@ -791,6 +791,8 @@ converted to v2 on first read. The migration is transparent and saves in v2 form
 is git-ignored. Never commit it or share the tokens with untrusted parties.
 ### Configuration file
 
+For the complete `.keyleaserc.json` schema, per-key types and environment equivalents, defaults, precedence, examples, and validation errors, see the [CLI configuration file guide](./docs/config-file.md).
+
 `keylease` reads an optional `.keyleaserc.json` from the working directory once
 per invocation; a missing file is ignored. CI jobs and teams can check one in
 instead of repeating the same network triple:
@@ -1311,6 +1313,10 @@ keylease-gateway/
 ├── README.md
 └── CONTRIBUTING.md
 ```
+
+For a command-first walkthrough covering prerequisites, workspace scripts, tests,
+and running the proxy against a local or Testnet contract, see the
+[local development guide](./docs/development.md).
 
 ## Development
 
