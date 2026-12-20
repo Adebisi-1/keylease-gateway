@@ -15,6 +15,7 @@ import {
   type QuoteDeps,
 } from './commands/lease.js';
 import { statusCommand, type StatusArgs, type StatusDeps } from './commands/status.js';
+import { decodeCommand, type DecodeArgs } from './commands/decode.js';
 import {
   releaseCommand,
   revokeCommand,
@@ -105,6 +106,7 @@ export type CommandName =
   | 'quote'
   | 'env'
   | 'status'
+  | 'decode-token'
   | 'settle'
   | 'revoke'
   | 'use-call'
@@ -124,6 +126,7 @@ export type Invocation =
   | { command: 'quote'; args: QuoteArgs }
   | { command: 'env'; args: EnvArgs }
   | { command: 'status'; args: StatusArgs }
+  | { command: 'decode-token'; args: DecodeArgs }
   | { command: 'settle'; args: SettleArgs }
   | { command: 'revoke'; args: RevokeArgs }
   | { command: 'use-call'; args: UseCallArgs }
@@ -265,6 +268,7 @@ const KNOWN_COMMANDS = [
   'quote',
   'env',
   'status',
+  'decode-token',
   'settle',
   'revoke',
   'use-call',
@@ -672,6 +676,16 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       }
       return { command: 'status', args };
     }
+    case 'decode-token': {
+      const token = positionals[0];
+      if (token === undefined) {
+        throw new CliError('decode-token requires a token argument', 'missing_option');
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      return { command: 'decode-token', args: { token, json: values.json === true } };
+    }
     case 'settle': {
       ensureNoPositionals(positionals);
       return {
@@ -930,6 +944,7 @@ Usage:
   ${CLI_NAME} quote   (--service <id> --calls <count> | --all [--calls <count>])
   ${CLI_NAME} env     --service <id> [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
+  ${CLI_NAME} decode-token <token> [--json]
   ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
@@ -950,6 +965,7 @@ Commands:
   acquire     Prepay a lease in keylease-core escrow and mint a session bearer token
   env         Write the temporary session keys of an acquired lease into a local .env
   status      Inspect an on-chain lease, or verify a session token offline
+  decode-token Decode a session token offline without verifying its signature
   settle      Settle an expired/exhausted lease: pay the provider, refund the consumer
   revoke      End a lease early and refund its unused calls
   use-call    Commit served calls on chain as the registered gateway
@@ -1143,6 +1159,8 @@ export async function run(
         return await envCommand(invocation.args, io, deps.env);
       case 'status':
         return await statusCommand(invocation.args, io, { logger, ...deps.status });
+      case 'decode-token':
+        return await decodeCommand(invocation.args, io);
       case 'settle':
         return await settleCommand(invocation.args, io, { logger, ...deps.settle });
       case 'revoke':

@@ -452,7 +452,7 @@ export const CONTRACT_ERROR_VARIANTS = {
   LeaseNotFound: 5, LeaseInactive: 6, LeaseExpired: 7, LeaseNotSettleable: 8,
   AlreadySettled: 9, InvalidCalls: 10, InvalidDuration: 11, InvalidPrice: 12,
   InvalidAmount: 13, Unauthorized: 14, InvalidConsumer: 15, BatchTooLarge: 16,
-  InvalidService: 17, SameAdminAndGateway: 18, Paused: 19,
+  InvalidService: 17, SameAdminAndGateway: 18, Paused: 19, SameWasmHash: 20,
 } as const;
 
 export function mapContractError(code: number | null): ErrorMessage {
@@ -537,6 +537,8 @@ export function mapContractError(code: number | null): ErrorMessage {
       return { message: 'Admin and gateway must be different accounts', nextStep: 'Initialize with separate administrative and quota-committing accounts.' };
     case 19:
       return { message: 'New leases are paused by the administrator', nextStep: 'Contact the operator; existing leases can still be served, revoked and settled.' };
+    case 20:
+      return { message: 'Contract already runs this wasm hash', nextStep: 'Upload and pass a new wasm hash if you intend to upgrade the contract.' };
     default:
       return {
         message: 'An unknown contract error occurred',

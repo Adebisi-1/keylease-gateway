@@ -120,6 +120,11 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     flags: ['--lease', '--token', '--check-chain', '--all', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
+    name: 'decode-token',
+    summary: 'Decode a session token without verifying its signature',
+    flags: ['--json', '--help'],
+  },
+  {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
     flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],

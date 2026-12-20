@@ -2150,6 +2150,25 @@ mod upgrade {
     }
 
     #[test]
+    fn upgrade_rejects_same_wasm_hash_and_allows_different_hash() {
+        let h = setup();
+        let first_hash = h.env.upload(KeyleaseCore);
+        h.client.upgrade(&first_hash);
+        assert_eq!(h.env.events().all().events().len(), 1);
+
+        let same_err = h.client.try_upgrade(&first_hash).unwrap_err().unwrap();
+        assert_eq!(same_err, Error::SameWasmHash);
+        // No new contract_updated event was emitted on the rejected upgrade.
+        assert_eq!(h.env.events().all().events().len(), 0);
+
+        let second_hash = h.env.upload(KeyleaseCoreNext);
+        h.client.upgrade(&second_hash);
+        assert_eq!(h.env.events().all().events().len(), 1);
+        let next = KeyleaseCoreNextClient::new(&h.env, &h.contract_id);
+        assert_eq!(next.version(), String::from_str(&h.env, "next"));
+    }
+
+    #[test]
     fn get_leases_returns_empty_and_preserves_mixed_id_order() {
         let h = setup();
         register(&h);
@@ -2353,4 +2372,224 @@ fn every_entrypoint_error_has_its_stable_numeric_code() {
         h.client
             .try_create_lease(&h.consumer, &service_id(&h.env), &1, &60)
     );
+    let current_hash = h.env.upload(KeyleaseCore);
+    h.client.upgrade(&current_hash);
+    assert_contract_code!(SameWasmHash, 20, h.client.try_upgrade(&current_hash));
+}
+
+#[test]
+fn lease_exists_covers_unknown_active_settled_and_revoked_ids() {
+    let h = setup();
+    register(&h);
+    assert!(!h.client.lease_exists(&999));
+
+    let settled_id = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+    assert!(h.client.lease_exists(&settled_id));
+    h.client.use_call(&settled_id, &1);
+    h.client.settle(&settled_id);
+    assert!(h.client.lease_exists(&settled_id));
+
+    let revoked_id = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+    h.client.revoke(&revoked_id);
+    assert!(h.client.lease_exists(&revoked_id));
+}
+
+#[test]
+fn settle_preview_matches_settle_across_usage_and_error_paths() {
+    let h = setup();
+    register(&h);
+
+    assert_eq!(
+        h.client.try_settle_preview(&999).unwrap_err().unwrap(),
+        Error::LeaseNotFound
+    );
+
+    // Full use (exhausted).
+    let full = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &4, &60);
+    assert_eq!(
+        h.client.try_settle_preview(&full).unwrap_err().unwrap(),
+        Error::LeaseNotSettleable
+    );
+    h.client.use_call(&full, &4);
+    let preview_full = h.client.settle_preview(&full);
+    assert_eq!(preview_full, (4_000, 0));
+    // Preview does not mutate state or move tokens.
+    assert!(!h.client.get_lease(&full).settled);
+    h.client.settle(&full);
+    assert_eq!(
+        h.client.try_settle_preview(&full).unwrap_err().unwrap(),
+        Error::AlreadySettled
+    );
+
+    // Partial use (expired).
+    let partial = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &60);
+    h.client.use_call(&partial, &3);
+
+    // Zero use (expired).
+    let zero = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &5, &60);
+
+    h.env.ledger().with_mut(|li| li.timestamp += 60);
+
+    let preview_partial = h.client.settle_preview(&partial);
+    assert_eq!(preview_partial, (3_000, 7_000));
+    let provider_before = balance(&h, &h.provider);
+    let consumer_before = balance(&h, &h.consumer);
+    h.client.settle(&partial);
+    assert_eq!(
+        balance(&h, &h.provider) - provider_before,
+        preview_partial.0
+    );
+    assert_eq!(
+        balance(&h, &h.consumer) - consumer_before,
+        preview_partial.1
+    );
+
+    let preview_zero = h.client.settle_preview(&zero);
+    assert_eq!(preview_zero, (0, 5_000));
+    let provider_before = balance(&h, &h.provider);
+    let consumer_before = balance(&h, &h.consumer);
+    h.client.settle(&zero);
+    assert_eq!(balance(&h, &h.provider) - provider_before, preview_zero.0);
+    assert_eq!(balance(&h, &h.consumer) - consumer_before, preview_zero.1);
+}
+
+#[test]
+fn revoke_many_revokes_batch_with_single_auth_and_emits_events() {
+    use soroban_sdk::{
+        testutils::{Events as _, MockAuth, MockAuthInvoke},
+        IntoVal, Vec as SVec,
+    };
+
+    let h = setup();
+    register(&h);
+
+    assert_eq!(
+        h.client.revoke_many(&h.consumer, &SVec::new(&h.env)),
+        SVec::new(&h.env)
+    );
+
+    let l1 = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &5, &60);
+    h.client.use_call(&l1, &2); // payable 2_000, refund 3_000
+    let l2 = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &4, &60);
+    // 0 used: payable 0, refund 4_000
+
+    let provider_before = balance(&h, &h.provider);
+    let consumer_before = balance(&h, &h.consumer);
+
+    let ids = SVec::from_array(&h.env, [l1, l2]);
+    let revoked = h
+        .client
+        .mock_auths(&[MockAuth {
+            address: &h.consumer,
+            invoke: &MockAuthInvoke {
+                contract: &h.contract_id,
+                fn_name: "revoke_many",
+                args: (h.consumer.clone(), ids.clone()).into_val(&h.env),
+                sub_invokes: &[],
+            },
+        }])
+        .revoke_many(&h.consumer, &ids);
+
+    assert_eq!(
+        h.env
+            .events()
+            .all()
+            .filter_by_contract(&h.contract_id)
+            .events()
+            .len(),
+        2
+    );
+
+    assert_eq!(revoked.len(), 2);
+    assert!(revoked.get(0).unwrap().settled);
+    assert!(!revoked.get(0).unwrap().active);
+    assert!(revoked.get(1).unwrap().settled);
+    assert!(!revoked.get(1).unwrap().active);
+
+    assert_eq!(balance(&h, &h.provider) - provider_before, 2_000);
+    assert_eq!(balance(&h, &h.consumer) - consumer_before, 7_000);
+}
+
+#[test]
+fn revoke_many_rejects_over_cap_unowned_settled_missing_and_duplicate() {
+    use soroban_sdk::Vec as SVec;
+
+    let h = setup();
+    register(&h);
+
+    let too_many = SVec::from_array(&h.env, [0u64; (crate::MAX_REVOKE_BATCH as usize) + 1]);
+    assert_eq!(
+        h.client
+            .try_revoke_many(&h.consumer, &too_many)
+            .unwrap_err()
+            .unwrap(),
+        Error::BatchTooLarge
+    );
+
+    let owned = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &2, &60);
+    let other_consumer = Address::generate(&h.env);
+    soroban_sdk::token::StellarAssetClient::new(&h.env, &h.token).mint(&other_consumer, &10_000);
+    let unowned = h
+        .client
+        .create_lease(&other_consumer, &service_id(&h.env), &2, &60);
+
+    // Unowned lease in batch fails atomically with Unauthorized.
+    assert_eq!(
+        h.client
+            .try_revoke_many(&h.consumer, &SVec::from_array(&h.env, [owned, unowned]))
+            .unwrap_err()
+            .unwrap(),
+        Error::Unauthorized
+    );
+    assert!(h.client.get_lease(&owned).active);
+
+    // Missing lease in batch fails atomically with LeaseNotFound.
+    assert_eq!(
+        h.client
+            .try_revoke_many(&h.consumer, &SVec::from_array(&h.env, [owned, 999]))
+            .unwrap_err()
+            .unwrap(),
+        Error::LeaseNotFound
+    );
+    assert!(h.client.get_lease(&owned).active);
+
+    // Duplicate id in batch fails atomically with AlreadySettled.
+    assert_eq!(
+        h.client
+            .try_revoke_many(&h.consumer, &SVec::from_array(&h.env, [owned, owned]))
+            .unwrap_err()
+            .unwrap(),
+        Error::AlreadySettled
+    );
+    assert!(h.client.get_lease(&owned).active);
+
+    // Already settled lease in batch fails atomically with AlreadySettled.
+    let settled = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+    h.client.revoke(&settled);
+    assert_eq!(
+        h.client
+            .try_revoke_many(&h.consumer, &SVec::from_array(&h.env, [owned, settled]))
+            .unwrap_err()
+            .unwrap(),
+        Error::AlreadySettled
+    );
+    assert!(h.client.get_lease(&owned).active);
 }
