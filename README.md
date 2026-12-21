@@ -1181,6 +1181,7 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_CORS_MAX_AGE_SECONDS` | no | `600` | `Access-Control-Max-Age` for preflight responses; accepted range `0`–`86400` |
 | `KEYLEASE_TRUST_PROXY` | no | `false` | Trusted edge proxies for `x-forwarded-*`: `true`, a hop count, or a comma-separated IP/CIDR list. When off, inbound `x-forwarded-*` headers are dropped and rebuilt from the socket. Behind nginx, use nginx's address (e.g. `127.0.0.1`); see [Running behind nginx](docs/runbook.md#6-running-behind-nginx) |
 | `KEYLEASE_MAX_INFLIGHT` | no | `1024` | Maximum concurrent proxied requests. Excess requests get `503` with `Retry-After: 1` before any quota is charged; `0` disables the cap |
+| `KEYLEASE_MAX_CONCURRENT_PER_LEASE` | no | `0` | Maximum concurrent in-flight requests per lease id (`0` means unlimited). Excess requests get `429 concurrent_limit_exceeded` with `Retry-After: 1` without charging quota |
 | `KEYLEASE_SERVICE_ID` | no | – | Optional upstream service identifier. When set, verifies that the lease was issued for this service (mismatches get `403 lease_service_mismatch`). Omitting this variable restores permissive behavior |
 | `KEYLEASE_RATE_LIMIT_PER_MINUTE` | no | `0` | Optional per-lease token-bucket rate limit in requests per minute (`0` disables). Denied requests get `429 rate_limited` with `Retry-After` without consuming quota |
 | `KEYLEASE_CIRCUIT_BREAKER_THRESHOLD` | no | `5` | Consecutive upstream failures before the circuit opens and fails fast with `503 upstream_unavailable` without consuming quota (`0` disables) |

@@ -6,6 +6,8 @@ import {
   LeaseVerifier,
   MAX_TOKEN_LIFETIME_SECONDS,
   extractBearerToken,
+  extractSafeTokenIdentifiers,
+  type FailureReason,
   type LeaseStateProvider,
 } from './verifier.js';
 import { TtlCache } from './cache.js';
@@ -763,6 +765,170 @@ describe('LeaseVerifier LRU counter eviction invariant', () => {
     if (res.ok) {
       // 5 total limit - 2 previously used - 1 currently served = 2 remaining
       expect(res.remainingCalls).toBe(2);
+    }
+  });
+});
+
+describe('extractSafeTokenIdentifiers (#217)', () => {
+  it('extracts lease_id and consumer from a well-formed token without verifying signature', () => {
+    const token = tokenFor('lease-42', IMPERSONATOR);
+    expect(extractSafeTokenIdentifiers(token)).toEqual({
+      leaseId: 'lease-42',
+      consumer: IMPERSONATOR.publicKey(),
+    });
+  });
+
+  it('returns empty object without throwing on malformed, empty, or truncated tokens', () => {
+    for (const bad of [
+      undefined,
+      null,
+      '',
+      'not-a-token',
+      'kls1.invalid.sig',
+      `${tokenFor('lease-1')}x`,
+      'kls1..',
+    ]) {
+      expect(() => extractSafeTokenIdentifiers(bad)).not.toThrow();
+      expect(extractSafeTokenIdentifiers(bad)).toEqual({});
+    }
+  });
+
+  it('drops unsafe lease_id values while keeping the valid consumer public key', () => {
+    const tokenLikeLeaseId = tokenFor('kls1.fake.payload', consumer);
+    const ids = extractSafeTokenIdentifiers(tokenLikeLeaseId);
+    expect(ids.leaseId).toBeUndefined();
+    expect(ids.consumer).toBe(consumer.publicKey());
+
+    const longLeaseId = tokenFor('a'.repeat(129), consumer);
+    expect(extractSafeTokenIdentifiers(longLeaseId)).toEqual({
+      consumer: consumer.publicKey(),
+    });
+  });
+});
+
+describe('LeaseVerifier denialsByReason stats (#207)', () => {
+  const allReasons: FailureReason[] = [
+    'missing_token',
+    'invalid_authorization',
+    'invalid_token',
+    'token_expired',
+    'token_lifetime_exceeded',
+    'token_lease_mismatch',
+    'lease_not_found',
+    'verification_unavailable',
+    'lease_inactive',
+    'lease_expired',
+    'consumer_mismatch',
+    'quota_exhausted',
+    'lease_service_mismatch',
+    'rate_limited',
+    'concurrent_limit_exceeded',
+  ];
+
+  it('initializes all FailureReason counters to zero and returns a non-mutating snapshot', () => {
+    const { verifier } = makeVerifier();
+    const snapshot = verifier.stats().denialsByReason;
+
+    for (const reason of allReasons) {
+      expect(snapshot[reason]).toBe(0);
+    }
+
+    snapshot.missing_token = 999;
+    expect(verifier.stats().denialsByReason.missing_token).toBe(0);
+  });
+
+  it('increments the matching key on every deny path without affecting allowed calls', async () => {
+    let activeLease: LeaseState | null = leaseState({ callsLimit: 2 });
+    let shouldFailRpc = false;
+    const nowMs = { value: START * 1_000 };
+    const provider: LeaseStateProvider = {
+      getLeaseState: vi.fn(async (leaseId: string) => {
+        if (shouldFailRpc) throw new Error('rpc down');
+        if (activeLease === null || leaseId !== activeLease.leaseId) {
+          const error = new Error('missing');
+          error.name = 'LeaseNotFoundError';
+          throw error;
+        }
+        return activeLease;
+      }),
+    };
+    const verifier = new LeaseVerifier({
+      provider,
+      cacheTtlMs: 30_000,
+      serviceId: 'weather-api',
+      rateLimitPerMinute: 1,
+      clock: () => nowMs.value,
+    });
+
+    // missing_token
+    expect((await verifier.verifyAuthorization(undefined)).ok).toBe(false);
+    // invalid_authorization
+    expect((await verifier.verifyAuthorization('Basic abc')).ok).toBe(false);
+    // invalid_token
+    expect((await verifier.verifyAuthorization('Bearer garbage')).ok).toBe(false);
+    // token_expired (past expiry)
+    expect(
+      (await verifier.verifyAuthorization(`Bearer ${tokenFor('lease-1', consumer, START - 10, START - 1)}`)).ok,
+    ).toBe(false);
+    // token_lifetime_exceeded
+    expect(
+      (await verifier.verifyAuthorization(`Bearer ${tokenFor('lease-1', consumer, START, START + MAX_TOKEN_LIFETIME_SECONDS + 1)}`)).ok,
+    ).toBe(false);
+    // lease_not_found
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('no-such-lease')}`)).ok).toBe(false);
+    // verification_unavailable
+    shouldFailRpc = true;
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('rpc-fail-lease')}`)).ok).toBe(false);
+    shouldFailRpc = false;
+
+    // lease_service_mismatch
+    activeLease = leaseState({ leaseId: 'wrong-svc', service: 'other-api' });
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('wrong-svc')}`)).ok).toBe(false);
+
+    // consumer_mismatch
+    activeLease = leaseState({ leaseId: 'wrong-owner', consumer: IMPERSONATOR.publicKey() });
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('wrong-owner')}`)).ok).toBe(false);
+
+    // lease_inactive
+    activeLease = leaseState({ leaseId: 'inactive', active: false });
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('inactive')}`)).ok).toBe(false);
+
+    // lease_expired
+    activeLease = leaseState({ leaseId: 'expired', expiresAt: START - 1 });
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('expired')}`)).ok).toBe(false);
+
+    // token_lease_mismatch
+    activeLease = leaseState({ leaseId: 'exp-mismatch', expiresAt: START + 3_600 });
+    expect(
+      (await verifier.verifyAuthorization(`Bearer ${tokenFor('exp-mismatch', consumer, START, START + 3_601)}`)).ok,
+    ).toBe(false);
+
+    // quota_exhausted
+    activeLease = leaseState({ leaseId: 'spent', callsLimit: 1, callsUsed: 1 });
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('spent')}`)).ok).toBe(false);
+
+    // concurrent_limit_exceeded (does not consume quota or rate-limit token)
+    activeLease = leaseState({ leaseId: 'concurrency', callsLimit: 5, callsUsed: 0 });
+    const concurrentDenied = await verifier.verifyAuthorization(
+      `Bearer ${tokenFor('concurrency')}`,
+      { checkAdmitted: () => false },
+    );
+    expect(concurrentDenied).toMatchObject({
+      ok: false,
+      status: 429,
+      reason: 'concurrent_limit_exceeded',
+      retryAfter: 1,
+    });
+    expect(verifier.localCalls('concurrency')).toBe(0);
+
+    // 1 allowed request then rate_limited
+    const allowed = await verifier.verifyAuthorization(`Bearer ${tokenFor('concurrency')}`);
+    expect(allowed.ok).toBe(true);
+    expect((await verifier.verifyAuthorization(`Bearer ${tokenFor('concurrency')}`)).ok).toBe(false);
+
+    const counts = verifier.stats().denialsByReason;
+    for (const reason of allReasons) {
+      expect(counts[reason], `expected ${reason} to be incremented once`).toBe(1);
     }
   });
 });

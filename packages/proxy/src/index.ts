@@ -32,6 +32,9 @@
  *                            a comma-separated IP/CIDR list (default: false)
  *   KEYLEASE_MAX_INFLIGHT    max concurrent proxied requests; excess get 503 + Retry-After
  *                            (default: 1024, 0 disables)
+ *   KEYLEASE_MAX_CONCURRENT_PER_LEASE
+ *                            max concurrent in-flight requests per lease id; excess get
+ *                            429 + Retry-After: 1 (default: 0, unlimited)
  *   KEYLEASE_FORWARD_AUTH    "true" to forward the caller's bearer token
  *   KEYLEASE_FORWARD_HEADERS comma-separated additional request header names to forward
  *   KEYLEASE_FORWARD_TRACE_HEADERS "true" to validate/forward W3C traceparent+tracestate (default: false)
@@ -47,6 +50,7 @@ import {
   buildProxyServer,
   DEFAULT_CORS_ALLOWED_HEADERS,
   DEFAULT_CORS_ALLOWED_METHODS,
+  DEFAULT_MAX_CONCURRENT_PER_LEASE,
   DEFAULT_MAX_IN_FLIGHT,
   DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
   drainProxyServer,
@@ -84,6 +88,7 @@ export interface ProxyEnv {
   KEYLEASE_SHUTDOWN_TIMEOUT_MS?: string | undefined;
   KEYLEASE_MAX_BODY_BYTES?: string | undefined;
   KEYLEASE_MAX_INFLIGHT?: string | undefined;
+  KEYLEASE_MAX_CONCURRENT_PER_LEASE?: string | undefined;
   KEYLEASE_SERVICE_ID?: string | undefined;
   KEYLEASE_RATE_LIMIT_PER_MINUTE?: string | undefined;
   KEYLEASE_CIRCUIT_BREAKER_THRESHOLD?: string | undefined;
@@ -124,6 +129,7 @@ export interface ResolvedConfig {
   quotaFlushMs: number;
   maxBodyBytes: number;
   maxInFlight: number;
+  maxConcurrentPerLease: number;
   serviceId?: string | undefined;
   rateLimitPerMinute: number;
   circuitBreakerThreshold: number;
@@ -311,6 +317,12 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     );
   }
 
+  const maxConcurrentPerLease = nonNegativeInt(
+    env.KEYLEASE_MAX_CONCURRENT_PER_LEASE,
+    DEFAULT_MAX_CONCURRENT_PER_LEASE,
+    'KEYLEASE_MAX_CONCURRENT_PER_LEASE',
+  );
+
   const rawServiceId = env.KEYLEASE_SERVICE_ID?.trim();
   const serviceId = rawServiceId && rawServiceId.length > 0 ? rawServiceId : undefined;
 
@@ -402,6 +414,7 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     }),
     maxBodyBytes,
     maxInFlight,
+    maxConcurrentPerLease,
     serviceId,
     rateLimitPerMinute,
     circuitBreakerThreshold,
@@ -438,6 +451,7 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     quotaFlushMs: config.quotaFlushMs,
     maxBodyBytes: config.maxBodyBytes,
     maxInFlight: config.maxInFlight,
+    maxConcurrentPerLease: config.maxConcurrentPerLease,
     serviceId: config.serviceId ?? null,
     rateLimitPerMinute: config.rateLimitPerMinute,
     circuitBreakerThreshold: config.circuitBreakerThreshold,
@@ -565,6 +579,7 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
     maxBodyBytes: config.maxBodyBytes,
     maxInFlight: config.maxInFlight,
+    maxConcurrentPerLease: config.maxConcurrentPerLease,
     circuitBreakerThreshold: config.circuitBreakerThreshold,
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,

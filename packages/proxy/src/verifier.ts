@@ -15,7 +15,12 @@
  * removing the local counter, ensuring on-chain calls_used reflects all
  * served traffic and prevents double-spending quota.
  */
-import { TokenVerificationError, verifySessionToken, type SessionTokenPayload } from '@keylease/cli/token';
+import {
+  TokenVerificationError,
+  parseSessionToken,
+  verifySessionToken,
+} from '@keylease/cli/token';
+import type { SessionTokenPayload } from '@keylease/cli/token';
 import { LeaseNotFoundError, type LeaseState } from '@keylease/cli/soroban';
 import { DEFAULT_TTL_MS, TtlCache } from './cache.js';
 import type { QuotaSink } from './quota.js';
@@ -40,7 +45,49 @@ export type FailureReason =
   | 'consumer_mismatch'
   | 'quota_exhausted'
   | 'lease_service_mismatch'
-  | 'rate_limited';
+  | 'rate_limited'
+  | 'concurrent_limit_exceeded';
+
+const FAILURE_REASONS: readonly FailureReason[] = [
+  'missing_token',
+  'invalid_authorization',
+  'invalid_token',
+  'token_expired',
+  'token_lifetime_exceeded',
+  'token_lease_mismatch',
+  'lease_not_found',
+  'verification_unavailable',
+  'lease_inactive',
+  'lease_expired',
+  'consumer_mismatch',
+  'quota_exhausted',
+  'lease_service_mismatch',
+  'rate_limited',
+  'concurrent_limit_exceeded',
+];
+
+function createDenialCounters(): Record<FailureReason, number> {
+  const counts = {} as Record<FailureReason, number>;
+  for (const reason of FAILURE_REASONS) {
+    counts[reason] = 0;
+  }
+  return counts;
+}
+
+export interface SafeTokenIdentifiers {
+  leaseId?: string;
+  consumer?: string;
+}
+
+export interface VerifyOptions {
+  /**
+   * Optional synchronous admission check invoked after authentication,
+   * on-chain state, and quota checks pass, immediately before rate limiting
+   * and consuming a call. Returning `false` denies the request with `429`
+   * (`concurrent_limit_exceeded`) without charging quota or rate-limit tokens.
+   */
+  checkAdmitted?: (lease: LeaseState) => boolean;
+}
 
 export type VerificationResult =
   | {
@@ -56,6 +103,10 @@ export type VerificationResult =
       reason: FailureReason;
       message: string;
       retryAfter?: number;
+      /** Safe lease identifier parsed or verified from the token/lease, when available. */
+      leaseId?: string;
+      /** Safe consumer public key parsed or verified from the token/lease, when available. */
+      consumer?: string;
     };
 
 export interface VerifierOptions {
@@ -92,6 +143,8 @@ export interface VerifierStats {
   cache: ReturnType<TtlCache<LeaseState>['stats']>;
   /** Stats for the terminal lease denial cache (cached LeaseNotFoundError outcomes). */
   denials: ReturnType<TtlCache<true>['stats']>;
+  /** Count of denied verifications keyed by failure reason. */
+  denialsByReason: Record<FailureReason, number>;
   rpcCalls: number;
   counters: number;
 }
@@ -105,6 +158,36 @@ export function extractBearerToken(header: string | undefined | null): string | 
   if (typeof header !== 'string') return null;
   const match = BEARER_PATTERN.exec(header.trim());
   return match?.[1] ?? null;
+}
+
+const MAX_SAFE_LEASE_ID_LENGTH = 128;
+
+function isSafeLeaseId(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= MAX_SAFE_LEASE_ID_LENGTH &&
+    !/\s/.test(value) &&
+    !value.startsWith('kls1.')
+  );
+}
+
+/**
+ * Best-effort extraction of `lease_id` and `consumer` for structured denial
+ * logs. Never throws on malformed input and never returns the raw token.
+ */
+export function extractSafeTokenIdentifiers(
+  token: string | null | undefined,
+): SafeTokenIdentifiers {
+  if (typeof token !== 'string' || token.length === 0) return {};
+  try {
+    const { payload } = parseSessionToken(token);
+    return {
+      ...(isSafeLeaseId(payload.lease_id) ? { leaseId: payload.lease_id } : {}),
+      consumer: payload.consumer,
+    };
+  } catch {
+    return {};
+  }
 }
 
 function nowSeconds(clock: () => number): number {
@@ -135,6 +218,7 @@ export class LeaseVerifier {
   private readonly calls = new Map<string, number>();
   private readonly inFlight = new Map<string, Promise<LeaseState>>();
   private readonly rateLimitBuckets = new Map<string, TokenBucket>();
+  private readonly denialsByReason: Record<FailureReason, number> = createDenialCounters();
   private rpcCalls = 0;
   private rpcDown = false;
 
@@ -167,24 +251,26 @@ export class LeaseVerifier {
    * Verifies an `Authorization: Bearer <lease_token>` header and, when allowed,
    * consumes one call from the lease's local quota.
    */
-  async verifyAuthorization(header: string | undefined | null): Promise<VerificationResult> {
+  async verifyAuthorization(
+    header: string | undefined | null,
+    options?: VerifyOptions,
+  ): Promise<VerificationResult> {
     const token = extractBearerToken(header);
     if (token === null) {
       const missing = header === undefined || header === null;
-      return {
-        ok: false,
-        status: 401,
-        reason: missing ? 'missing_token' : 'invalid_authorization',
-        message: missing
+      return this.deny(
+        401,
+        missing ? 'missing_token' : 'invalid_authorization',
+        missing
           ? 'missing Authorization: Bearer <lease_token> header'
           : 'authorization header must contain exactly one Bearer token',
-      };
+      );
     }
-    return this.verify(token);
+    return this.verify(token, options);
   }
 
   /** Verifies a raw session token and consumes a call when allowed. */
-  async verify(token: string): Promise<VerificationResult> {
+  async verify(token: string, options?: VerifyOptions): Promise<VerificationResult> {
     let payload: SessionTokenPayload;
     try {
       payload = verifySessionToken(token, {
@@ -194,36 +280,40 @@ export class LeaseVerifier {
     } catch (error) {
       if (error instanceof TokenVerificationError) {
         const expired = error.code === 'token_expired' || error.code === 'token_not_yet_valid';
-        return {
-          ok: false,
-          status: 401,
-          reason: expired ? 'token_expired' : 'invalid_token',
-          message:
-            error.code === 'token_not_yet_valid'
-              ? 'session token issued-at is in the future beyond allowed clock skew'
-              : error.message,
-        };
+        return this.deny(
+          401,
+          expired ? 'token_expired' : 'invalid_token',
+          error.code === 'token_not_yet_valid'
+            ? 'session token issued-at is in the future beyond allowed clock skew'
+            : error.message,
+          extractSafeTokenIdentifiers(token),
+        );
       }
       throw error;
     }
 
+    const tokenIds: SafeTokenIdentifiers = {
+      ...(isSafeLeaseId(payload.lease_id) ? { leaseId: payload.lease_id } : {}),
+      consumer: payload.consumer,
+    };
+
     if (payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SECONDS) {
-      return {
-        ok: false,
-        status: 401,
-        reason: 'token_lifetime_exceeded',
-        message: `token lifetime exceeds the maximum of ${MAX_TOKEN_LIFETIME_SECONDS} seconds`,
-      };
+      return this.deny(
+        401,
+        'token_lifetime_exceeded',
+        `token lifetime exceeds the maximum of ${MAX_TOKEN_LIFETIME_SECONDS} seconds`,
+        tokenIds,
+      );
     }
 
     const nowSec = nowSeconds(this.clock);
     if (payload.iat > nowSec + this.clockSkewSeconds) {
-      return {
-        ok: false,
-        status: 401,
-        reason: 'token_expired',
-        message: 'session token issued-at is in the future beyond allowed clock skew',
-      };
+      return this.deny(
+        401,
+        'token_expired',
+        'session token issued-at is in the future beyond allowed clock skew',
+        tokenIds,
+      );
     }
 
     let lease: LeaseState;
@@ -231,85 +321,83 @@ export class LeaseVerifier {
       lease = await this.resolveLease(payload.lease_id);
     } catch (error) {
       if (isLeaseNotFound(error)) {
-        return {
-          ok: false,
-          status: 403,
-          reason: 'lease_not_found',
-          message: `lease ${payload.lease_id} does not exist on chain`,
-        };
+        return this.deny(
+          403,
+          'lease_not_found',
+          `lease ${payload.lease_id} does not exist on chain`,
+          tokenIds,
+        );
       }
-      return {
-        ok: false,
-        status: 503,
-        reason: 'verification_unavailable',
-        message: `unable to verify lease ${payload.lease_id} over Soroban RPC`,
-      };
+      return this.deny(
+        503,
+        'verification_unavailable',
+        `unable to verify lease ${payload.lease_id} over Soroban RPC`,
+        tokenIds,
+      );
     }
 
     if (this.serviceId !== undefined && lease.service !== this.serviceId) {
-      return {
-        ok: false,
-        status: 403,
-        reason: 'lease_service_mismatch',
-        message: `lease is for service "${lease.service}", expected "${this.serviceId}"`,
-      };
+      return this.deny(
+        403,
+        'lease_service_mismatch',
+        `lease is for service "${lease.service}", expected "${this.serviceId}"`,
+        tokenIds,
+      );
     }
 
     if (payload.consumer !== lease.consumer) {
-      return {
-        ok: false,
-        status: 403,
-        reason: 'consumer_mismatch',
-        message: 'token consumer does not own this lease',
-      };
+      return this.deny(
+        403,
+        'consumer_mismatch',
+        'token consumer does not own this lease',
+        tokenIds,
+      );
     }
     if (!lease.active) {
-      return {
-        ok: false,
-        status: 403,
-        reason: 'lease_inactive',
-        message: 'lease has been revoked',
-      };
+      return this.deny(403, 'lease_inactive', 'lease has been revoked', tokenIds);
     }
     if (lease.expiresAt <= nowSeconds(this.clock)) {
-      return {
-        ok: false,
-        status: 403,
-        reason: 'lease_expired',
-        message: 'lease has expired',
-      };
+      return this.deny(403, 'lease_expired', 'lease has expired', tokenIds);
     }
 
     if (payload.exp !== lease.expiresAt) {
-      return {
-        ok: false,
-        status: 403,
-        reason: 'token_lease_mismatch',
-        message: 'token expiry does not match the lease expiry',
-      };
+      return this.deny(
+        403,
+        'token_lease_mismatch',
+        'token expiry does not match the lease expiry',
+        tokenIds,
+      );
     }
 
     const limit = lease.callsLimit;
     const used = Math.max(lease.callsUsed, this.localCalls(lease.leaseId));
     if (used >= limit) {
-      return {
-        ok: false,
-        status: 403,
-        reason: 'quota_exhausted',
-        message: `lease quota exhausted (${limit} calls spent)`,
-      };
+      return this.deny(
+        403,
+        'quota_exhausted',
+        `lease quota exhausted (${limit} calls spent)`,
+        tokenIds,
+      );
+    }
+
+    if (options?.checkAdmitted && !options.checkAdmitted(lease)) {
+      return this.deny(
+        429,
+        'concurrent_limit_exceeded',
+        `too many concurrent requests for lease ${lease.leaseId}; retry shortly`,
+        { retryAfter: 1, ...tokenIds },
+      );
     }
 
     if (this.rateLimitPerMinute > 0) {
       const rateCheck = this.checkRateLimit(lease.leaseId);
       if (!rateCheck.allowed) {
-        return {
-          ok: false,
-          status: 429,
-          reason: 'rate_limited',
-          message: `rate limit of ${this.rateLimitPerMinute} req/min exceeded for lease ${lease.leaseId}`,
-          retryAfter: rateCheck.retryAfter,
-        };
+        return this.deny(
+          429,
+          'rate_limited',
+          `rate limit of ${this.rateLimitPerMinute} req/min exceeded for lease ${lease.leaseId}`,
+          { retryAfter: rateCheck.retryAfter, ...tokenIds },
+        );
       }
     }
 
@@ -340,8 +428,27 @@ export class LeaseVerifier {
     return {
       cache: this.cache.stats(),
       denials: this.denialCache.stats(),
+      denialsByReason: { ...this.denialsByReason },
       rpcCalls: this.rpcCalls,
       counters: this.calls.size,
+    };
+  }
+
+  private deny(
+    status: 401 | 403 | 429 | 503,
+    reason: FailureReason,
+    message: string,
+    extra: { retryAfter?: number; leaseId?: string; consumer?: string } = {},
+  ): Extract<VerificationResult, { ok: false }> {
+    this.denialsByReason[reason] += 1;
+    return {
+      ok: false,
+      status,
+      reason,
+      message,
+      ...(extra.retryAfter === undefined ? {} : { retryAfter: extra.retryAfter }),
+      ...(extra.leaseId === undefined ? {} : { leaseId: extra.leaseId }),
+      ...(extra.consumer === undefined ? {} : { consumer: extra.consumer }),
     };
   }
 

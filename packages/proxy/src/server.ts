@@ -8,6 +8,10 @@ import type { Socket } from 'node:net';
 import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import {
+  extractBearerToken,
+  extractSafeTokenIdentifiers,
+} from './verifier.js';
 import type { LeaseVerifier } from './verifier.js';
 
 /** Headers defined by RFC 9110 that must never be forwarded verbatim. */
@@ -199,6 +203,12 @@ export interface ProxyOptions {
    * `Retry-After`. Defaults to 1024; 0 disables the cap.
    */
   maxInFlight?: number;
+  /**
+   * Maximum number of concurrent in-flight requests allowed per lease id.
+   * Excess requests get a 429 with `Retry-After: 1` without charging quota.
+   * Defaults to 0 (unlimited).
+   */
+  maxConcurrentPerLease?: number;
   /** Consecutive failures before opening the upstream circuit breaker (default: 5, 0 disables). */
   circuitBreakerThreshold?: number;
   /** Cooldown in ms before circuit breaker transitions to half-open (default: 30000). */
@@ -233,6 +243,8 @@ export interface ProxyOptions {
 }
 
 export const DEFAULT_MAX_IN_FLIGHT = 1024;
+/** Default per-lease concurrent request cap; `0` means unlimited. */
+export const DEFAULT_MAX_CONCURRENT_PER_LEASE = 0;
 /** Default per-request upstream timeout; `0` disables it. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 /** Default deadline for receiving upstream response headers. */
@@ -671,6 +683,7 @@ export const PROXY_PROBLEM_TITLES: Readonly<Record<string, string>> = {
   quota_exhausted: 'Quota exhausted',
   lease_service_mismatch: 'Lease service mismatch',
   rate_limited: 'Rate limited',
+  concurrent_limit_exceeded: 'Concurrent limit exceeded',
   overloaded: 'Overloaded',
   upgrade_required: 'Upgrade required',
   upstream_unavailable: 'Upstream unavailable',
@@ -727,6 +740,7 @@ export const PROXY_PROBLEM_TYPES: Record<string, string> = {
   quota_exhausted: problemTypeUri('quota_exhausted'),
   lease_service_mismatch: problemTypeUri('lease_service_mismatch'),
   rate_limited: problemTypeUri('rate_limited'),
+  concurrent_limit_exceeded: problemTypeUri('concurrent_limit_exceeded'),
   overloaded: problemTypeUri('overloaded'),
   upgrade_required: problemTypeUri('upgrade_required'),
   upstream_unavailable: problemTypeUri('upstream_unavailable'),
@@ -793,6 +807,23 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   });
 
   const maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
+  const maxConcurrentPerLease =
+    options.maxConcurrentPerLease ?? DEFAULT_MAX_CONCURRENT_PER_LEASE;
+  const inFlightByLease = new Map<string, number>();
+  const acquireLeaseSlot = (leaseId: string): boolean => {
+    const active = inFlightByLease.get(leaseId) ?? 0;
+    if (active >= maxConcurrentPerLease) return false;
+    inFlightByLease.set(leaseId, active + 1);
+    return true;
+  };
+  const releaseLeaseSlot = (leaseId: string): void => {
+    const active = inFlightByLease.get(leaseId) ?? 0;
+    if (active <= 1) {
+      inFlightByLease.delete(leaseId);
+    } else {
+      inFlightByLease.set(leaseId, active - 1);
+    }
+  };
   const responseHeaderTimeoutMs =
     options.responseHeaderTimeoutMs ?? DEFAULT_RESPONSE_HEADER_TIMEOUT_MS;
   let upstreamSlots = 0;
@@ -985,30 +1016,87 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         );
     }
 
-    const decision = await verifier.verifyAuthorization(request.headers.authorization);
-    if (!decision.ok) {
-      metrics.requestsDenied.set(
-        decision.reason,
-        (metrics.requestsDenied.get(decision.reason) ?? 0) + 1,
-      );
-      recordOutcome(decision.reason);
-      request.log.info(
-        { reason: decision.reason, url: request.url, requestId: request.id },
-        'request denied by lease verifier',
-      );
-      const deniedReply = reply.code(decision.status).type(proxyProblemContentType(problemJson));
-      applyNoCacheToErrorReply(deniedReply);
-      if (decision.status === 503) {
-        deniedReply.header('retry-after', String(verificationRetryAfterSeconds));
-      } else if (decision.status === 429 && decision.retryAfter !== undefined) {
-        deniedReply.header('retry-after', String(decision.retryAfter));
+    let acquiredLeaseId: string | undefined;
+    try {
+      const decision =
+        maxConcurrentPerLease > 0
+          ? await verifier.verifyAuthorization(request.headers.authorization, {
+              checkAdmitted: (lease) => {
+                if (!acquireLeaseSlot(lease.leaseId)) return false;
+                acquiredLeaseId = lease.leaseId;
+                return true;
+              },
+            })
+          : await verifier.verifyAuthorization(request.headers.authorization);
+      if (!decision.ok) {
+        metrics.requestsDenied.set(
+          decision.reason,
+          (metrics.requestsDenied.get(decision.reason) ?? 0) + 1,
+        );
+        recordOutcome(decision.reason);
+        const parsedIds =
+          decision.leaseId === undefined && decision.consumer === undefined
+            ? extractSafeTokenIdentifiers(extractBearerToken(request.headers.authorization))
+            : undefined;
+        const leaseId = decision.leaseId ?? parsedIds?.leaseId;
+        const consumer = decision.consumer ?? parsedIds?.consumer;
+        request.log.warn(
+          {
+            reason: decision.reason,
+            url: request.url,
+            requestId: request.id,
+            ...(leaseId === undefined ? {} : { leaseId }),
+            ...(consumer === undefined ? {} : { consumer }),
+          },
+          'request denied by lease verifier',
+        );
+        const deniedReply = reply.code(decision.status).type(proxyProblemContentType(problemJson));
+        applyNoCacheToErrorReply(deniedReply);
+        if (decision.status === 503) {
+          deniedReply.header('retry-after', String(verificationRetryAfterSeconds));
+        } else if (decision.status === 429 && decision.retryAfter !== undefined) {
+          deniedReply.header('retry-after', String(decision.retryAfter));
+        }
+        return deniedReply.send(
+          proxyProblemBody(decision.status, decision.reason, decision.message, problemJson),
+        );
       }
-      return deniedReply.send(
-        proxyProblemBody(decision.status, decision.reason, decision.message, problemJson),
-      );
-    }
 
-    metrics.requestsAllowed += 1;
+      if (maxConcurrentPerLease > 0 && acquiredLeaseId === undefined) {
+        if (!acquireLeaseSlot(decision.lease.leaseId)) {
+          metrics.requestsDenied.set(
+            'concurrent_limit_exceeded',
+            (metrics.requestsDenied.get('concurrent_limit_exceeded') ?? 0) + 1,
+          );
+          recordOutcome('concurrent_limit_exceeded');
+          request.log.warn(
+            {
+              reason: 'concurrent_limit_exceeded',
+              url: request.url,
+              requestId: request.id,
+              leaseId: decision.lease.leaseId,
+              consumer: decision.lease.consumer,
+            },
+            'request denied by lease verifier',
+          );
+          const deniedReply = reply
+            .code(429)
+            .header('retry-after', '1')
+            .type(proxyProblemContentType(problemJson));
+          applyNoCacheToErrorReply(deniedReply);
+          return deniedReply.send(
+            proxyProblemBody(
+              429,
+              'concurrent_limit_exceeded',
+              `too many concurrent requests for lease ${decision.lease.leaseId}; retry shortly`,
+              problemJson,
+            ),
+          );
+        }
+        acquiredLeaseId = decision.lease.leaseId;
+      }
+
+      metrics.requestsAllowed += 1;
 
     const target = resolveUpstreamUrl(upstream, request.raw.url ?? '/');
     const method = request.method;
@@ -1177,6 +1265,11 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       return reply.send(responseStream);
     } finally {
       if (!responseStreaming) cleanup();
+    }
+    } finally {
+      if (acquiredLeaseId !== undefined) {
+        releaseLeaseSlot(acquiredLeaseId);
+      }
     }
   };
 
