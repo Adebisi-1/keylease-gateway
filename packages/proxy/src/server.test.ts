@@ -2732,3 +2732,272 @@ describe('problem+json more errors', () => {
     await app.close();
   });
 });
+
+describe('denial warn logs include safe identifiers without tokens (#217)', () => {
+  it('logs leaseId and consumer at warn level for denied requests and never logs the token', async () => {
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string | undefined }> = [];
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ active: false }) }),
+      fetchImpl: stubFetch(() => okJson({ ok: true })).impl,
+    });
+    app.log.warn = ((obj: unknown, msg?: string) => {
+      warnings.push({ obj: obj as Record<string, unknown>, msg });
+    }) as typeof app.log.warn;
+
+    const token = mintToken('lease-warn-1', consumer);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/protected',
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.msg).toBe('request denied by lease verifier');
+    expect(warnings[0]?.obj).toMatchObject({
+      reason: 'lease_inactive',
+      leaseId: 'lease-warn-1',
+      consumer: consumer.publicKey(),
+    });
+    const serialized = JSON.stringify(warnings[0]?.obj);
+    expect(serialized).not.toContain(token);
+    expect(serialized.toLowerCase()).not.toContain('authorization');
+    await app.close();
+  });
+
+  it('logs malformed token denials at warn level without throwing or leaking raw bearer values', async () => {
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string | undefined }> = [];
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: stubFetch(() => okJson({ ok: true })).impl,
+    });
+    app.log.warn = ((obj: unknown, msg?: string) => {
+      warnings.push({ obj: obj as Record<string, unknown>, msg });
+    }) as typeof app.log.warn;
+
+    const rawSecret = 'super-malformed-bearer-secret-value';
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/protected',
+      headers: { authorization: `Bearer ${rawSecret}` },
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.obj).toMatchObject({ reason: 'invalid_token' });
+    expect(warnings[0]?.obj['leaseId']).toBeUndefined();
+    expect(warnings[0]?.obj['consumer']).toBeUndefined();
+    const serialized = JSON.stringify(warnings[0]?.obj);
+    expect(serialized).not.toContain(rawSecret);
+    expect(serialized.toLowerCase()).not.toContain('authorization');
+    await app.close();
+  });
+
+  it('extracts safe identifiers at warn level even when a custom verifier omits them', async () => {
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string | undefined }> = [];
+    const token = mintToken('lease-mock-1', consumer);
+    const mockVerifier = {
+      cacheTtlMs: 30_000,
+      serviceId: 'weather-api',
+      verifyAuthorization: async () => ({
+        ok: false as const,
+        status: 403 as const,
+        reason: 'quota_exhausted' as const,
+        message: 'quota exhausted',
+      }),
+      isReady: async () => true,
+      stats: () => ({
+        cache: { hits: 0, misses: 0, evictions: 0, size: 0 },
+        denials: { hits: 0, misses: 0, evictions: 0, size: 0 },
+        denialsByReason: {},
+        rpcCalls: 0,
+        counters: 0,
+      }),
+    } as unknown as LeaseVerifier;
+
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: mockVerifier,
+      fetchImpl: stubFetch(() => okJson({ ok: true })).impl,
+    });
+    app.log.warn = ((obj: unknown, msg?: string) => {
+      warnings.push({ obj: obj as Record<string, unknown>, msg });
+    }) as typeof app.log.warn;
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/protected',
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.obj).toMatchObject({
+      reason: 'quota_exhausted',
+      leaseId: 'lease-mock-1',
+      consumer: consumer.publicKey(),
+    });
+    expect(JSON.stringify(warnings[0]?.obj)).not.toContain(token);
+    await app.close();
+  });
+});
+
+describe('per-lease concurrent request limit (#208)', () => {
+  function makeConcurrentServer(maxConcurrentPerLease: number) {
+    const leases = new Map<string, LeaseState>([
+      ['lease-a', leaseState({ leaseId: 'lease-a', callsLimit: 100 })],
+      ['lease-b', leaseState({ leaseId: 'lease-b', callsLimit: 100 })],
+    ]);
+    const releases: Array<{ url: string; resolve: () => void }> = [];
+    const { impl, calls } = stubFetch(
+      (url) =>
+        new Promise<Response>((resolve) => {
+          releases.push({ url, resolve: () => resolve(okJson({ ok: true, url })) });
+        }),
+    );
+    const verifier = makeVerifier({
+      getLeaseState: async (leaseId) => {
+        const lease = leases.get(leaseId);
+        if (!lease) throw Object.assign(new Error('not found'), { name: 'LeaseNotFoundError' });
+        return lease;
+      },
+    });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier,
+      fetchImpl: impl,
+      maxConcurrentPerLease,
+    });
+    const send = (leaseId: string, path = '/v1/data') =>
+      app.inject({
+        method: 'GET',
+        url: path,
+        headers: { authorization: `Bearer ${mintToken(leaseId)}` },
+      });
+    return { app, verifier, calls, releases, send };
+  }
+
+  it('denies over-limit requests for one lease with 429 and Retry-After: 1 without blocking another lease', async () => {
+    const { app, verifier, calls, releases, send } = makeConcurrentServer(1);
+
+    const reqA1 = send('lease-a', '/a1');
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // Second concurrent request for lease-a is rejected without charging quota
+    const reqA2 = await send('lease-a', '/a2');
+    expect(reqA2.statusCode).toBe(429);
+    expect(reqA2.headers['retry-after']).toBe('1');
+    expect(reqA2.headers['cache-control']).toBe('no-store');
+    expect(reqA2.json()).toMatchObject({ error: 'concurrent_limit_exceeded' });
+    expect(verifier.localCalls('lease-a')).toBe(1);
+    expect(calls).toHaveLength(1);
+
+    // A different lease is unaffected and proceeds concurrently
+    const reqB1 = send('lease-b', '/b1');
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+
+    releases.forEach((r) => r.resolve());
+    expect((await reqA1).statusCode).toBe(200);
+    expect((await reqB1).statusCode).toBe(200);
+
+    // After lease-a completes, its slot is released for the next request
+    const reqA3 = send('lease-a', '/a3');
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    releases[2]!.resolve();
+    expect((await reqA3).statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('releases the per-lease slot when the upstream request fails', async () => {
+    let fail = true;
+    const { impl } = stubFetch(async () => {
+      if (fail) throw new Error('boom');
+      return okJson({ recovered: true });
+    });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ callsLimit: 10 }) }),
+      fetchImpl: impl,
+      maxConcurrentPerLease: 1,
+    });
+
+    const first = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(first.statusCode).toBe(502);
+
+    fail = false;
+    const second = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(second.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('treats 0 as unlimited', async () => {
+    const { app, calls, releases, send } = makeConcurrentServer(0);
+    const pending = [send('lease-a', '/1'), send('lease-a', '/2'), send('lease-a', '/3')];
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    releases.forEach((r) => r.resolve());
+    for (const res of await Promise.all(pending)) {
+      expect(res.statusCode).toBe(200);
+    }
+    await app.close();
+  });
+
+  it('enforces the limit via fallback when a mock verifier ignores checkAdmitted', async () => {
+    const releases: Array<() => void> = [];
+    const { impl, calls } = stubFetch(
+      () =>
+        new Promise<Response>((resolve) => {
+          releases.push(() => resolve(okJson({ ok: true })));
+        }),
+    );
+    const mockVerifier = {
+      cacheTtlMs: 30_000,
+      serviceId: 'weather-api',
+      verifyAuthorization: async () => ({
+        ok: true as const,
+        lease: leaseState({ leaseId: 'lease-fallback' }),
+        payload: { v: 1, lease_id: 'lease-fallback', consumer: consumer.publicKey(), iat: NOW, exp: NOW + 3_600 },
+        remainingCalls: 9,
+      }),
+      isReady: async () => true,
+      stats: () => ({}),
+    } as unknown as LeaseVerifier;
+
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: mockVerifier,
+      fetchImpl: impl,
+      maxConcurrentPerLease: 1,
+    });
+
+    const first = app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken('lease-fallback')}` },
+    });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    const second = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken('lease-fallback')}` },
+    });
+    expect(second.statusCode).toBe(429);
+    expect(second.headers['retry-after']).toBe('1');
+    expect(second.json()).toMatchObject({ error: 'concurrent_limit_exceeded' });
+
+    releases[0]!();
+    expect((await first).statusCode).toBe(200);
+    await app.close();
+  });
+});

@@ -18,6 +18,15 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `LeaseVerifier.stats()` now exposes a copy of `denialsByReason`, counting
+  every denial keyed by `FailureReason` (#207).
+- Denial logs from `@keylease/proxy` now emit at `warn` level and include the
+  verified or safely parsed `leaseId` and `consumer` public key without ever
+  logging the bearer token or `authorization` header (#217).
+- `KEYLEASE_MAX_CONCURRENT_PER_LEASE` (default `0`, unlimited) caps concurrent
+  in-flight requests per lease id, returning `429 concurrent_limit_exceeded`
+  with `Retry-After: 1` without charging quota (#208).
+
 - Exhaustive public-entrypoint assertions for all 19 typed contract errors and
   a CLI/Rust numeric mapping regression; documented minimal triggers and the
   difference between source 0.4.0 and the older public testnet WASM.

@@ -181,3 +181,23 @@ describe('resolveConfig KEYLEASE_PROBLEM_JSON', () => {
     ).toBe(true);
   });
 });
+
+describe('resolveConfig KEYLEASE_MAX_CONCURRENT_PER_LEASE (#208)', () => {
+  it('defaults to 0 (unlimited) and parses non-negative integers', () => {
+    expect(resolveConfig(base).maxConcurrentPerLease).toBe(0);
+    expect(
+      resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: '0' }).maxConcurrentPerLease,
+    ).toBe(0);
+    expect(
+      resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: '4' }).maxConcurrentPerLease,
+    ).toBe(4);
+  });
+
+  it('rejects negative, empty, non-numeric, and fractional values', () => {
+    for (const bad of ['-1', '', 'many', '2.5']) {
+      expect(() =>
+        resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: bad }),
+      ).toThrow(ProxyConfigError);
+    }
+  });
+});
