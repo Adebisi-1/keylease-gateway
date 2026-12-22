@@ -59,6 +59,15 @@ export const JSON_SCHEMAS: Record<string, JsonSchema> = {
     active: 'boolean',
     price_per_call: 'number',
   },
+  registerService: {
+    tx_hash: 'string',
+    service: {
+      service: 'string',
+      provider: 'string',
+      active: 'boolean',
+      price_per_call: 'number',
+    },
+  },
   lifecycle: {
     leaseId: 'string',
     status: 'string',
@@ -183,6 +192,18 @@ describe('shared JSON output contracts', () => {
       JSON_SCHEMAS.setServiceActive,
     );
     assertShape({ leaseId: '42', status: 'settled' }, JSON_SCHEMAS.lifecycle);
+    assertShape(
+      {
+        tx_hash: 'beef',
+        service: {
+          service: 'weather-api',
+          provider: 'Gprovider',
+          active: true,
+          price_per_call: 1_000,
+        },
+      },
+      JSON_SCHEMAS.registerService,
+    );
     assertShape(
       { error: { code: 'missing_option', message: '--duration is required' } },
       JSON_SCHEMAS.error,

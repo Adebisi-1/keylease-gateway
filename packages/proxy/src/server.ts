@@ -3,7 +3,7 @@
  * token (signature + cached on-chain state + local quota), then forwards
  * allowed requests to the protected upstream API.
  */
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
@@ -13,6 +13,7 @@ import {
   extractSafeTokenIdentifiers,
 } from './verifier.js';
 import type { LeaseVerifier } from './verifier.js';
+import { PROXY_VERSION } from './version.js';
 
 /** Headers defined by RFC 9110 that must never be forwarded verbatim. */
 export const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
@@ -68,6 +69,16 @@ export const CORS_EXPOSED_HEADERS: readonly string[] = [
   'x-keylease-lease-id',
   'x-keylease-calls-remaining',
 ];
+
+/**
+ * Compares two bearer tokens in constant time. Both values are hashed first so
+ * the comparison is independent of the supplied token's length.
+ */
+export function constantTimeTokenEquals(provided: string, expected: string): boolean {
+  const providedDigest = createHash('sha256').update(provided, 'utf8').digest();
+  const expectedDigest = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(providedDigest, expectedDigest);
+}
 
 export type CircuitState = 'closed' | 'open' | 'half-open';
 
@@ -240,6 +251,11 @@ export interface ProxyOptions {
   problemDetails?: boolean;
   /** Alias for `problemJson`. */
   rfc9457?: boolean;
+  /**
+   * Bearer token protecting `POST /admin/cache/flush`. When unset or empty,
+   * the admin endpoint responds with 404.
+   */
+  adminToken?: string | null | undefined;
 }
 
 export const DEFAULT_MAX_IN_FLIGHT = 1024;
@@ -394,7 +410,6 @@ export function buildUpstreamHeaders(
     ) {
       out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
     }
-    out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
   }
   return out;
 }
@@ -778,6 +793,10 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       clock: options.clock,
     });
   const forwardAuthorization = options.forwardAuthorization === true;
+  const adminToken =
+    typeof options.adminToken === 'string' && options.adminToken.length > 0
+      ? options.adminToken
+      : null;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const verificationRetryAfterSeconds = Math.max(
     1,
@@ -1274,7 +1293,34 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   };
 
   app.get('/healthz', async (_request, reply) => {
-    return reply.code(200).type('application/json; charset=utf-8').send({ status: 'ok' });
+    return reply
+      .code(200)
+      .type('application/json; charset=utf-8')
+      .send({ status: 'ok', version: PROXY_VERSION });
+  });
+
+  app.post('/admin/cache/flush', async (request, reply) => {
+    if (adminToken === null) {
+      return reply
+        .code(404)
+        .type(proxyProblemContentType(problemJson))
+        .send(proxyProblemBody(404, 'not_found', 'not found', problemJson));
+    }
+    const provided = extractBearerToken(request.headers.authorization);
+    if (provided === null || !constantTimeTokenEquals(provided, adminToken)) {
+      reply.header('www-authenticate', 'Bearer');
+      return reply
+        .code(401)
+        .type(proxyProblemContentType(problemJson))
+        .send(
+          proxyProblemBody(401, 'unauthorized', 'invalid admin bearer token', problemJson),
+        );
+    }
+    const flushed = verifier.flushCache();
+    return reply
+      .code(200)
+      .type('application/json; charset=utf-8')
+      .send({ status: 'ok', flushed });
   });
 
   app.get('/readyz', async (_request, reply) => {

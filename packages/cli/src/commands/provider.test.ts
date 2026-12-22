@@ -3,10 +3,17 @@ import { describe, expect, it, vi } from 'vitest';
 import { CliError, run, type CliIo } from '../index.js';
 import {
   describeSetServiceActiveError,
+  registerServiceCommand,
   setServiceActiveCommand,
+  type RegisterServiceArgs,
   type SetServiceActiveArgs,
 } from './provider.js';
-import { ContractCallError, type ServiceState } from '../client/soroban.js';
+import {
+  ContractCallError,
+  SorobanClient,
+  type RegisterServiceResult,
+  type ServiceState,
+} from '../client/soroban.js';
 
 const PROVIDER = Keypair.random();
 
@@ -190,5 +197,171 @@ describe('setServiceActiveCommand', () => {
     expect(() =>
       parseArgv(['set-service-active', '--service', 'weather-api', '--active', 'true']),
     ).toThrow(/--secret is required/);
+  });
+});
+
+function registerArgs(overrides: Partial<RegisterServiceArgs> = {}): RegisterServiceArgs {
+  return {
+    service: 'weather-api',
+    price: 1_000,
+    secret: PROVIDER.secret(),
+    json: false,
+    ...overrides,
+  };
+}
+
+function registered(): RegisterServiceResult {
+  return { txHash: 'deadbeef', service: state(true) };
+}
+
+describe('registerServiceCommand', () => {
+  it('registers a service and reports the transaction hash', async () => {
+    const registerServiceWithTxHash = vi.fn(async () => registered());
+    const { io, out, err } = captureIo();
+
+    expect(
+      await registerServiceCommand(registerArgs(), io, {
+        createClient: () => ({ registerServiceWithTxHash }),
+      }),
+    ).toBe(0);
+    expect(err).toEqual([]);
+    const [signer, service, price] = registerServiceWithTxHash.mock.calls[0] as unknown as [
+      Keypair,
+      string,
+      number,
+    ];
+    expect(signer.publicKey()).toBe(PROVIDER.publicKey());
+    expect(service).toBe('weather-api');
+    expect(price).toBe(1_000);
+    expect(out.join('\n')).toContain('Registered service "weather-api"');
+    expect(out.join('\n')).toContain('deadbeef');
+  });
+
+  it('prints the transaction hash and service state with --json', async () => {
+    const { io, out } = captureIo();
+    expect(
+      await registerServiceCommand(registerArgs({ json: true }), io, {
+        createClient: () => ({ registerServiceWithTxHash: async () => registered() }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(out.join('\n'))).toEqual({
+      tx_hash: 'deadbeef',
+      service: {
+        service: 'weather-api',
+        provider: PROVIDER.publicKey(),
+        active: true,
+        price_per_call: 1_000,
+        lease_count: 2,
+      },
+    });
+  });
+
+  it('rejects invalid prices', async () => {
+    const { parseArgv } = await import('../index.js');
+    for (const price of ['-1', 'abc', '1.5', '']) {
+      expect(() =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'weather-api',
+          '--price',
+          price,
+          '--secret',
+          PROVIDER.secret(),
+        ]),
+      ).toThrow(CliError);
+    }
+    expect(() =>
+      parseArgv(['register-service', '--service', 'weather-api', '--secret', PROVIDER.secret()]),
+    ).toThrow(/--price is required/);
+
+    await expect(
+      registerServiceCommand(registerArgs({ price: 0 }), captureIo().io, {
+        createClient: () => ({
+          registerServiceWithTxHash: async () => registered(),
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_price', exitCode: 2 });
+
+    await expect(
+      registerServiceCommand(registerArgs(), captureIo().io, {
+        createClient: () => ({
+          registerServiceWithTxHash: async () => {
+            throw new ContractCallError('register_service', 12, 'Error(Contract, #12)');
+          },
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_price' });
+  });
+
+  it('reports Unauthorized when another provider owns the service', async () => {
+    const signer = Keypair.random();
+    await expect(
+      registerServiceCommand(registerArgs({ secret: signer.secret() }), captureIo().io, {
+        createClient: () => ({
+          registerServiceWithTxHash: async () => {
+            throw new ContractCallError('register_service', 14, 'Error(Contract, #14)');
+          },
+        }),
+      }),
+    ).rejects.toMatchObject({
+      code: 'auth_failure',
+      exitCode: 1,
+      message: expect.stringContaining('not the provider'),
+    });
+
+    const { io, err, out } = captureIo();
+    const code = await run(
+      [
+        'register-service',
+        '--service',
+        'weather-api',
+        '--price',
+        '1000',
+        '--secret',
+        signer.secret(),
+        '--json',
+      ],
+      io,
+      {
+        'register-service': {
+          createClient: () => ({
+            registerServiceWithTxHash: async () => {
+              throw new ContractCallError('register_service', 14, 'Error(Contract, #14)');
+            },
+          }),
+        },
+      },
+    );
+    expect(code).toBe(1);
+    expect(out).toEqual([]);
+    expect(JSON.parse(err.join('\n')).error.code).toBe('auth_failure');
+  });
+
+  it('passes --poll-interval into SorobanClientOptions', async () => {
+    const fromEnv = vi
+      .spyOn(SorobanClient, 'fromEnv')
+      .mockReturnValue({
+        registerServiceWithTxHash: async () => registered(),
+      } as unknown as SorobanClient);
+    const { io } = captureIo();
+
+    expect(
+      await registerServiceCommand(registerArgs({ pollIntervalMs: 250 }), io, {
+        logger: undefined,
+      }),
+    ).toBe(0);
+    expect(fromEnv).toHaveBeenCalledWith(
+      expect.objectContaining({ KEYLEASE_NETWORK: undefined }),
+      undefined,
+      expect.objectContaining({ txPollIntervalMs: 250 }),
+    );
+
+    await registerServiceCommand(registerArgs(), io);
+    expect(fromEnv).toHaveBeenLastCalledWith(
+      expect.anything(),
+      undefined,
+      expect.objectContaining({ txPollIntervalMs: undefined }),
+    );
   });
 });
