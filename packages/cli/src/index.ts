@@ -1007,84 +1007,97 @@ export function renderHelp(): string {
   return wrapHelpText(`${CLI_NAME} ${CLI_VERSION} - Soroban lease manager for KeyLease gateways
 
 Usage:
-  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>] [--wait-for-index] [--index-timeout <duration>]
+  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs>
+    --secret <key> [--fee <stroops>] [--timeout <seconds>] [--wait-for-index]
+    [--index-timeout <duration>]
   ${CLI_NAME} quote   (--service <id> --calls <count> | --all [--calls <count>])
-  ${CLI_NAME} env     --service <id> [--file <path>]
-  ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
+  ${CLI_NAME} env     --service <id> [--file <path>] [--export] [--unset]
+  ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain]
+    | --all
   ${CLI_NAME} decode-token <token> [--json]
-  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
-  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key>
+    [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key>
+    [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
   ${CLI_NAME} config  show [--json]
   ${CLI_NAME} config  init [--force]
-  ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} sessions [--prune] [--remove <id>[,<id>...]] [--json]
   ${CLI_NAME} export-sessions [--include-tokens] [--output <path>] [--json]
   ${CLI_NAME} import-sessions --file <path> [--replace] [--json]
   ${CLI_NAME} services [list] [--start <n>] [--limit <n>]
-  ${CLI_NAME} set-service-active --service <id> --active true|false --secret <key>
-  ${CLI_NAME} register-service --service <id> --price <amount> --secret <key>
-  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
+  ${CLI_NAME} set-service-active --service <id> --active true|false
+    --secret <key>
+  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>]
+    [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
 Commands:
-  acquire     Prepay a lease in keylease-core escrow and mint a session bearer token
-  env         Write the temporary session keys of an acquired lease into a local .env
+  acquire     Prepay keylease-core escrow and mint a session bearer token
+  env         Write temporary session keys of an acquired lease into .env
   status      Inspect an on-chain lease, or verify a session token offline
   decode-token Decode a session token offline without verifying its signature
-  settle      Settle an expired/exhausted lease: pay the provider, refund the consumer
+  settle      Settle an expired/exhausted lease: pay provider, refund consumer
   revoke      End a lease early and refund its unused calls
   use-call    Commit served calls on chain as the registered gateway
   release     Release an expired lease to claim the consumer refund
-  whoami      Show the resolved network, contract, consumer key and stored leases
+  whoami      Show resolved network, contract, consumer key and stored leases
   config      Show resolved configuration or write a starter .keyleaserc.json
   sessions    List locally stored leases or prune expired entries
   export-sessions Export non-expired sessions to a secure JSON file
   import-sessions Import and validate sessions from a JSON file
   services    List registered services and their price per call
   set-service-active Pause or resume a service as its provider
-  register-service Register a service or update its price as its provider
-  doctor      Check config, session store, RPC reachability and contract existence
+  doctor      Check config, sessions, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
 Options:
-  --service <id>              Service identifier the lease is scoped to (default: .keyleaserc.json);
-                              --service, --secret, --rpc and --contract reject empty values as missing
+  --service <id>              Service identifier (default: .keyleaserc.json);
+                              --service, --secret, --rpc and --contract
+                              reject empty values as missing
   --calls <count>             Number of API calls the lease authorises
-  --duration <secs>           Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
+  --duration <secs>           Lease lifetime in seconds
+                              (min: ${MIN_DURATION_SECONDS},
+                              max: ${MAX_DURATION_SECONDS} / 365 days)
   --secret <key>              Stellar secret seed (S...) of the consumer account
-  --lease <id>                On-chain lease id (repeatable or comma-separated for settle/revoke)
-  --fee <stroops>             Transaction inclusion fee in stroops (positive integer)
-  --timeout <seconds>         Transaction envelope timeout (positive integer; default: 60)
-  --poll-interval <ms>        Transaction confirmation polling interval (100-60000; default: 1000)
-  --price <amount>            Price per call in token smallest units (non-negative integer)
-  --active <true|false>       Activate or pause a service (set-service-active)
-  --start <n>                 Zero-based offset of the first service in the page
-  --limit <n>                 Maximum services in the page (1-50)
-  --remove <id>               Forget one or more stored lease ids (for "sessions")
-  --export                    Write export KEY=value assignments (for "env")
-  --yes                       Skip the confirmation prompt for settle/revoke
-  --wait-for-index            Wait until the acquired lease appears in consumer leases index
-  --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms; default: 30s)
-  --dry-run                   Quote the price of --calls without signing or submitting
+  --lease <id>                On-chain lease id (repeatable or comma-separated
+                              for settle/revoke)
+  --fee <stroops>             Transaction inclusion fee in stroops
+                              (positive integer)
+  --timeout <seconds>         Transaction envelope timeout (positive integer;
+                              default: 60)
+  --wait-for-index            Wait until the acquired lease appears in
+                              consumer leases index
+  --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms;
+                              default: 30s)
+  --dry-run                   Quote --calls without signing or submitting
   --lease <id>                On-chain lease id (decimal u64)
   --token <token>             Session bearer token to verify offline
   --check-chain               Check the token's current lease over Soroban RPC
-  --all                       Summarise usage of stored unexpired leases (status) or quote all services (quote)
-  --file <path>               Target env file for "env" (default: .env) or input JSON for "import-sessions"
-  --output <path>             Destination file path for "export-sessions" (requires 0600 or narrower permissions)
-  --include-tokens            Include unredacted session tokens when running "export-sessions"
-  --replace                   Allow "import-sessions" to overwrite existing lease IDs
-  --unset                     Remove the KeyLease session keys from the env file (for "env")
+  --all                       Summarise stored unexpired leases (status) or
+                              quote all services (quote)
+  --file <path>               Target env file for "env" (default: .env) or
+                              input JSON for "import-sessions"
+  --output <path>             Destination for "export-sessions" (requires
+                              0600 or narrower permissions)
+  --include-tokens            Include unredacted session tokens for
+                              "export-sessions"
+  --replace                   Allow "import-sessions" to overwrite lease IDs
+  --export                    Write session keys for "env"
+  --unset                     Remove KeyLease session keys (for "env")
+  --remove <id>               Remove sessions (repeatable or comma-separated)
   --network <name>            testnet | mainnet | local (default: testnet)
   --rpc <url>                 Soroban RPC endpoint override
   --contract <id>             keylease-core contract id override
   --prune                     Remove expired sessions (for "sessions")
   --json                      Machine-readable JSON output
-  --quiet                     Suppress human-readable success output (errors still go to stderr)
-  --verbose                   Print debug diagnostics (network, RPC calls, polling) to stderr
+  --quiet                     Suppress human-readable success output
+                              (errors still go to stderr)
+  --verbose                   Print debug diagnostics (network, RPC calls,
+                              polling) to stderr
   -h, --help                  Show this help
 
 Error reference:

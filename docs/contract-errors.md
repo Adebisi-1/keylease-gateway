@@ -75,12 +75,15 @@ own CLI error code are listed under [Mapped by the CLI](#mapped-by-the-cli).
 | 12 | Price per call is invalid (must be positive) | Contact the operator. The service has an invalid price configuration. |
 | 13 | Payment amount is invalid | Ensure you have sufficient funds. Verify your account balance and try again. |
 | 14 | Operation not authorized | You do not have permission for this operation. Check that you are using the correct account. |
-| 15 | The contract cannot be its own lease consumer | Use the funded consumer account that will own the lease and receive refunds. |
-| 16 | Settlement batch exceeds the contract limit | Submit at most 50 lease IDs in each settle_many invocation. |
-| 17 | Invalid service identifier | Use 1–64 ASCII letters, digits, hyphens, underscores or dots. |
-| 18 | Admin and gateway must be different accounts | Initialize with separate administrative and quota-committing accounts. |
-| 19 | New leases are paused by the administrator | Contact the operator; existing leases can still be served, revoked and settled. |
-| 20 | Contract already runs this wasm hash | Upload and pass a new wasm hash if you intend to upgrade the contract. |
+| 15 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 16 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 17 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 19 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 20 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+
+`mapContractError` has no entry for codes 15–20 yet, so the CLI prints its
+generic message for them. Use the codes table above for these variants.
 
 ## Checked locally or reported by the contract
 
