@@ -254,6 +254,10 @@ the count is unrecoverable by design ([§3.8](#38-what-cannot-be-reconciled)).
   `keylease_requests_total`, `keylease_requests_allowed_total`,
   `keylease_requests_denied_total{error="…"}`, `keylease_cache_hits_total`,
   `keylease_cache_misses_total`, and `keylease_upstream_latency_seconds_*`.
+  With a gateway secret configured it also exports
+  `keylease_quota_flush_successes_total`,
+  `keylease_quota_flush_failures_total`, `keylease_quota_pending_calls` and
+  `keylease_quota_pending_leases`.
 * Logs are pino JSON on stdout. Alert on these `msg` values:
   `request denied by lease verifier` (carries `reason`; a spike in
   `verification_unavailable` is an RPC incident), `upstream request failed`,
@@ -262,11 +266,13 @@ the count is unrecoverable by design ([§3.8](#38-what-cannot-be-reconciled)).
 * Each response carries `x-request-id`; a valid inbound value is reused,
   anything else is replaced by a UUID. It is also forwarded upstream and
   appears on the `access` log line.
-* Gaps to plan around: there is **no metric or log line for pending/uncommitted
-  quota**, no success log per commit, and the `access` line records the method,
-  path, status, byte counts and duration but **not** the lease id. Per-lease
-  evidence has to come from the client (`x-keylease-calls-remaining`) or the
-  upstream's own request log.
+* Gaps to plan around: there is **no log line for pending/uncommitted quota**
+  and no success log per commit. The `keylease_quota_pending_*` gauges are a
+  live snapshot that resets on restart, so scrape them before stopping an
+  instance. The `access` line records the method, path, status, byte counts and
+  duration but **not** the lease id. Per-lease evidence has to come from the
+  client (`x-keylease-calls-remaining`), the upstream's own request log
+  (`x-keylease-lease-id`), or the commit-failure warnings.
 
 ---
 
@@ -488,10 +494,11 @@ Consequences:
 
 ### 3.5 Identifying incomplete accounting
 
-The proxy keeps **no per-lease served-call ledger**: there is no pending-count
-metric, no commit success log, and the `access` log line has no lease id. Exact
-reconstruction is therefore impossible from proxy output alone. Evidence you do
-have:
+The proxy keeps **no per-lease served-call ledger**: there is no historical
+pending-count metric (the live `keylease_quota_pending_*` gauges reset on
+restart), no commit success log, and the `access` log line has no lease id.
+Exact reconstruction is therefore impossible from proxy output alone. Evidence
+you do have:
 
 1. The baseline `callsUsed` you recorded at startup (1.7).
 2. Client-visible `x-keylease-calls-remaining` values from responses.
@@ -501,7 +508,8 @@ have:
    `count` fields name the affected lease and batch size.
 
 Treat any `calls_used` that is lower than the best evidence of served calls as
-drift, and reconcile before the lease expires.
+drift, and reconcile before the lease expires. For a bounded outage, §3.9 turns
+these sources into one delta per lease.
 
 ### 3.6 Reconciling with `use_call`
 
@@ -597,6 +605,257 @@ procedure gaps:
 Never "correct" a lease by incrementing or decrementing counters that the
 contract does not expose, and never settle a lease to make a discrepancy go
 away — settlement is what turns accounting into payouts.
+
+### 3.9 Reconciling quota after a proxy outage
+
+Use this procedure when the proxy crashed, was killed, or logged failed
+`use_call` commits. It narrows §3.5–3.8 to a bounded outage window and gives you
+one delta per lease to commit.
+
+#### Verified facts and assumptions
+
+| Statement | Status | Source |
+| --- | --- | --- |
+| `use_call` authorises the registered gateway, not the admin | Verified | `contracts/keylease-core/src/lib.rs` (`config.gateway.require_auth()`) |
+| `keylease use-call` accepts `--lease`, `--count`, `--secret`, `--network`, `--rpc`, `--contract`, `--json` | Verified | `packages/cli/src/index.ts` parser and `keylease help` |
+| `--count` must be a positive integer; `0` is rejected | Verified | `requirePositiveInt` in `packages/cli/src/index.ts` |
+| `use_call` clamps at `calls_limit` and has no idempotency key | Verified | `contracts/keylease-core/src/lib.rs` |
+| A failed commit is requeued and retried up to 5 times (base 1 s, cap 30 s) | Verified | `packages/proxy/src/quota.ts` |
+| `flush()` clears the pending map before commits resolve, so a crash mid-flush loses those counts | Verified | `packages/proxy/src/quota.ts` |
+| Upstream requests carry `x-keylease-lease-id` and `x-request-id` | Verified | `packages/proxy/src/server.ts` |
+| `keylease use-call --json` prints the lease state but no transaction hash | Verified | `packages/cli/src/commands/lifecycle.ts` |
+| The proxy access log attributes calls to a lease | False — it has no lease id | `packages/proxy/src/server.ts` |
+| The upstream logged every served request for the window | Assumption — depends on its own logging | — |
+| A failed commit means the count did not reach the chain | Assumption — an RPC error is not proof either way | §3.7 |
+
+#### Step 1 — Bound the outage and stop new traffic
+
+1. Remove the instance from the load balancer.
+2. If it is still running, send **one** `SIGTERM` and wait for
+   `shutdown complete: drained` (exit 0). A second signal skips the final flush
+   (§5.2). If it crashed, use the last log timestamp as the end of the window.
+3. Do not start a replacement that serves the same leases until step 4 is
+   finished; a new instance adds calls you cannot separate from the old window.
+4. Stop that tenant at the edge if you can. The proxy has no per-lease kill
+   switch. Do **not** revoke the lease to stop traffic: revocation ends the
+   lease, so `use_call` can no longer reconcile it (`Error(Contract, #6)`).
+
+#### Step 2 — Collect per-lease evidence
+
+Read the captured stdout log. The only per-lease commit evidence is the failure
+warning, which carries `leaseId` and `count`:
+
+```bash
+jq -c 'select(.msg == "on-chain quota commit failed; calls requeued")' proxy.log
+jq -c 'select(.msg == "on-chain quota lease limit reached; flushing pending calls early")' proxy.log
+```
+
+- A retry logs the **same** `count` again. Take the last value per lease; do not
+  sum them.
+- `on-chain quota lease limit reached` means an early flush was attempted, not
+  that calls were lost.
+- Before stopping a live instance, scrape `/metrics` (when
+  `KEYLEASE_METRICS_ENABLED=true` and a gateway secret is configured):
+  `keylease_quota_pending_calls` and `keylease_quota_pending_leases` are the
+  uncommitted totals at that moment. They reset on restart.
+
+Then estimate served calls from independent evidence:
+
+- **Upstream request log:** count requests in the outage window carrying
+  `x-keylease-lease-id: <lease-id>`. This is the strongest per-lease estimate
+  when the upstream records headers.
+- **Client telemetry:** the last allowed response's
+  `x-keylease-calls-remaining` gives `callsLimit - remaining` as a lower bound
+  on calls served for that lease.
+
+#### Step 3 — Read the authoritative on-chain state
+
+```bash
+node packages/cli/dist/index.js status --lease "$LEASE_ID" --json \
+  --network "$KEYLEASE_NETWORK" --contract "$KEYLEASE_CONTRACT_ID"
+```
+
+Record `callsUsed`, `callsLimit`, `expiresAt`, `active` and `settled`. Make sure
+no other replica is still serving the lease before trusting this read; another
+instance can commit while you work.
+
+#### Step 4 — Compute one delta and guard against double counting
+
+```text
+served_estimate = max(upstream_count, callsLimit - last_remaining)
+delta           = served_estimate - callsUsed_now
+```
+
+- If `delta <= 0`, stop: there is nothing to reconcile. Do not call `use_call`.
+- Cap `delta` at `callsLimit - callsUsed_now`. `use_call` would silently clamp
+  anyway, hiding the excess.
+- Wait for the retry window before reading `callsUsed`. Failed commits are
+  requeued and retried, so a commit can land after your first read. Draining the
+  instance in step 1 is the reliable way to stop that.
+- Count only admitted calls: `502 bad_gateway` and `504 gateway_timeout` consumed
+  quota; `401`, `403`, `429` and `503` denials did not (§2).
+- Never resubmit an ambiguous result. Read the chain first (§3.7).
+- Keep one delta per lease and write it down before submitting.
+
+#### Step 5 — Commit the delta with the gateway key
+
+The signer must be the address returned as `gateway` by `get_config`; derive its
+public key from the seed first (§1.3). The lease must be active, unexpired and
+not settled.
+
+```bash
+export KEYLEASE_NETWORK=testnet
+export KEYLEASE_CONTRACT_ID=CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC
+export LEASE_ID=42
+export DELTA=7
+
+node packages/cli/dist/index.js use-call \
+  --lease "$LEASE_ID" \
+  --count "$DELTA" \
+  --secret "$KEYLEASE_GATEWAY_SECRET" \
+  --network "$KEYLEASE_NETWORK" \
+  --contract "$KEYLEASE_CONTRACT_ID" \
+  --json
+```
+
+- `--count` must be at least 1.
+- There is no `--dry-run` for `use-call`. To preview the contract call shape
+  without sending it, use the `stellar contract invoke --send=no` form in §3.6
+  step 4. Simulation does not prove the key is authorised.
+- The CLI requires `--secret`, so the seed is in the process arguments while the
+  command runs. Run it on a trusted host, fill the variable without echoing it
+  (`read -rsp 'Gateway secret seed: ' KEYLEASE_GATEWAY_SECRET; echo`), keep shell
+  history off, and `unset` it afterwards. This version has no stdin or
+  environment-variable option for `--secret`.
+- Successful output shape (values illustrative):
+
+  ```json
+  {
+    "lease_id": "42",
+    "committed": 7,
+    "calls_used": 17,
+    "calls_limit": 25,
+    "remaining_calls": 8
+  }
+  ```
+
+- The CLI reports these failures: wrong signer (an auth failure, or contract
+  `#14` when the contract returns `Unauthorized`), `#7` expired, `#6` revoked
+  or settled, `#5` not found.
+
+**The admin key is not a reconciliation path.** `use_call` authorises
+`config.gateway`, so running the same command with the admin seed fails the
+authorisation check (the CLI reports `the signer is not the registered gateway
+for this contract`; the contract's `Unauthorized` variant is `#14`) unless the
+admin is also the registered gateway:
+
+```bash
+# Fails on purpose unless this address is also the registered gateway.
+node packages/cli/dist/index.js use-call \
+  --lease "$LEASE_ID" --count "$DELTA" \
+  --secret "$KEYLEASE_ADMIN_SECRET" \
+  --network "$KEYLEASE_NETWORK" --contract "$KEYLEASE_CONTRACT_ID" \
+  --json
+```
+
+The admin key can only change the gateway, for example:
+
+```bash
+stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
+  --source-account admin-ops -- set_gateway --gateway "$NEW_GATEWAY_PUBLIC_KEY"
+```
+
+After a rotation, the newly registered gateway key performs the reconciliation.
+Use the old gateway key only while it is still the registered one.
+
+#### Step 6 — Verify the delta landed
+
+```bash
+node packages/cli/dist/index.js status --lease "$LEASE_ID" --json \
+  --network "$KEYLEASE_NETWORK" --contract "$KEYLEASE_CONTRACT_ID"
+```
+
+`callsUsed` must equal the step 3 value plus `delta`, or `callsLimit` when the
+delta was clamped. The contract also emits `calls_committed` with
+`(calls_used, remaining)` under `(calls_committed, consumer, lease_id)`.
+
+`keylease use-call` does not print a transaction hash. If the incident record
+needs one, use the `stellar contract invoke` form in §3.6 step 5 instead, or
+locate the `calls_committed` event for the lease id.
+
+#### Step 7 — Delay settlement until reconciliation is complete
+
+Settlement turns `calls_used` into money and cannot be undone:
+
+- `payable = floor(price_paid × calls_used / calls_limit)` to the provider;
+  the consumer receives the remainder as `refund`.
+- `settle` is allowed only when the lease has expired or is exhausted; before
+  that it fails with `Error(Contract, #8)`.
+- After expiry, `use_call` fails with `Error(Contract, #7)`, so reconciliation
+  is impossible. Finish it before `expiresAt`, or record the shortfall.
+- If the lease is already exhausted, `use_call` clamps to `calls_limit` and
+  changes nothing; there is no delta to add.
+
+Delay settlement until all of these hold:
+
+1. The old instance is drained or stopped and no replica is serving the lease.
+2. All commit retries have settled and `callsUsed` matches the evidence.
+3. The incident log contains the evidence, the delta and the `use-call` result.
+
+Preview the split, then settle. Settlement is permissionless: any funded account
+can sign, so `--secret` does not have to be the consumer's key.
+
+```bash
+# Preview only: simulation, no state change.
+stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
+  --send=no --source-account "$READ_ONLY_SOURCE" -- settle_preview --lease_id "$LEASE_ID"
+
+node packages/cli/dist/index.js settle --lease "$LEASE_ID" --secret "$SETTLER_SECRET" \
+  --network "$KEYLEASE_NETWORK" --contract "$KEYLEASE_CONTRACT_ID" --yes --json
+```
+
+Do not revoke the lease to force a payout: `revoke` ends it and uses the same
+under-reported `calls_used`, and `use_call` cannot run afterwards.
+
+#### Post-settlement checklist
+
+Run these in order and attach the output to the incident record. Take the
+balance snapshots **before** settling as well, so the deltas are measurable.
+
+1. `keylease status --lease "$LEASE_ID" --json` reports `settled: true`,
+   `active: false`, and the reconciled `callsUsed`.
+2. `get_config` returns the `token` used for the checks below:
+
+   ```bash
+   stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
+     --send=no --source-account "$READ_ONLY_SOURCE" -- get_config
+   ```
+
+3. The provider's token balance increased by `payable`:
+
+   ```bash
+   stellar contract invoke --id "$KEYLEASE_ESCROW_TOKEN" --network "$KEYLEASE_NETWORK" \
+     --send=no --source-account "$READ_ONLY_SOURCE" -- balance --id "$PROVIDER_PUBLIC_KEY"
+   ```
+
+4. The consumer's token balance increased by `refund`:
+
+   ```bash
+   stellar contract invoke --id "$KEYLEASE_ESCROW_TOKEN" --network "$KEYLEASE_NETWORK" \
+     --send=no --source-account "$READ_ONLY_SOURCE" -- balance --id "$CONSUMER_PUBLIC_KEY"
+   ```
+
+   For the native SAC these amounts are stroops (7 decimals); check another
+   asset's decimals before converting.
+5. `payable + refund == price_paid` and
+   `payable == floor(price_paid * calls_used / calls_limit)`.
+6. The `lease_settled` event carries `(payable, refund)` under
+   `(lease_settled, provider, lease_id)` and matches the balance deltas.
+7. The incident log records: outage window, evidence used, `callsUsed` before,
+   delta, `use-call` output, settle result and before/after balances.
+
+If any check fails, stop and re-read the chain before submitting another
+transaction. There is no exactly-once retry.
 
 ---
 

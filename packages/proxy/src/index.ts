@@ -61,6 +61,7 @@ import { OnChainQuota, QuotaCapacityWarning, type QuotaSink } from './quota.js';
 
 export * from './cache.js';
 export * from './quota.js';
+export * from './rate-limiter.js';
 export * from './server.js';
 export * from './verifier.js';
 
