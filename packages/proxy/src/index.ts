@@ -55,6 +55,7 @@ import {
   DEFAULT_MAX_IN_FLIGHT,
   DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
   drainProxyServer,
+  setProxyCors,
   type ResolvedCorsOptions,
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
@@ -310,6 +311,33 @@ function parseCorsHeaders(raw: string | undefined): string[] {
   return headers;
 }
 
+/**
+ * Parses and validates the `KEYLEASE_CORS_*` settings. Kept separate from
+ * `resolveConfig` so a SIGHUP reload can re-read just the CORS policy and fail
+ * without touching anything else.
+ */
+export function resolveCorsConfig(env: ProxyEnv): ResolvedCorsOptions {
+  const corsOrigins = parseCorsOrigins(env.KEYLEASE_CORS_ALLOWED_ORIGINS);
+  const corsAllowCredentials = env.KEYLEASE_CORS_ALLOW_CREDENTIALS === 'true';
+  if (corsAllowCredentials && corsOrigins.includes(CORS_ORIGIN_WILDCARD)) {
+    throw new ProxyConfigError(
+      'KEYLEASE_CORS_ALLOW_CREDENTIALS requires explicit KEYLEASE_CORS_ALLOWED_ORIGINS (a wildcard origin cannot be combined with credentials)',
+    );
+  }
+  return {
+    allowedOrigins: corsOrigins,
+    allowedHeaders: parseCorsHeaders(env.KEYLEASE_CORS_ALLOWED_HEADERS),
+    allowedMethods: [...DEFAULT_CORS_ALLOWED_METHODS],
+    allowCredentials: corsAllowCredentials,
+    maxAgeSeconds: boundedInt(
+      env.KEYLEASE_CORS_MAX_AGE_SECONDS,
+      DEFAULT_CORS_MAX_AGE_SECONDS,
+      'KEYLEASE_CORS_MAX_AGE_SECONDS',
+      { min: 0, max: MAX_CORS_MAX_AGE_SECONDS },
+    ),
+  };
+}
+
 export function resolveConfig(env: ProxyEnv): ResolvedConfig {
   const upstream = env.KEYLEASE_UPSTREAM_URL;
   if (!upstream) {
@@ -392,25 +420,7 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     'KEYLEASE_UPSTREAM_TIMEOUT_MS',
   );
 
-  const corsOrigins = parseCorsOrigins(env.KEYLEASE_CORS_ALLOWED_ORIGINS);
-  const corsAllowCredentials = env.KEYLEASE_CORS_ALLOW_CREDENTIALS === 'true';
-  if (corsAllowCredentials && corsOrigins.includes(CORS_ORIGIN_WILDCARD)) {
-    throw new ProxyConfigError(
-      'KEYLEASE_CORS_ALLOW_CREDENTIALS requires explicit KEYLEASE_CORS_ALLOWED_ORIGINS (a wildcard origin cannot be combined with credentials)',
-    );
-  }
-  const cors: ResolvedCorsOptions = {
-    allowedOrigins: corsOrigins,
-    allowedHeaders: parseCorsHeaders(env.KEYLEASE_CORS_ALLOWED_HEADERS),
-    allowedMethods: [...DEFAULT_CORS_ALLOWED_METHODS],
-    allowCredentials: corsAllowCredentials,
-    maxAgeSeconds: boundedInt(
-      env.KEYLEASE_CORS_MAX_AGE_SECONDS,
-      DEFAULT_CORS_MAX_AGE_SECONDS,
-      'KEYLEASE_CORS_MAX_AGE_SECONDS',
-      { min: 0, max: MAX_CORS_MAX_AGE_SECONDS },
-    ),
-  };
+  const cors = resolveCorsConfig(env);
 
   return {
     upstream,
@@ -538,6 +548,44 @@ export function quotaSinkFrom(
   });
 }
 
+/**
+ * Re-reads the CORS settings on `SIGHUP` and swaps them into the running
+ * server. The new values are parsed and validated first; if they are invalid
+ * the error is logged and the previous policy stays in force. Returns a
+ * function that detaches the listener.
+ */
+export function attachCorsReloadHandler(
+  options: {
+    readEnv: () => ProxyEnv;
+    apply: (cors: ResolvedCorsOptions) => void;
+    logger?: {
+      info: (obj: unknown, msg: string) => void;
+      warn: (obj: unknown, msg: string) => void;
+    };
+    processObj?: Pick<NodeJS.Process, 'on' | 'removeListener'>;
+  },
+): () => void {
+  const proc = options.processObj ?? process;
+  const onSighup = () => {
+    let next: ResolvedCorsOptions;
+    try {
+      next = resolveCorsConfig(options.readEnv());
+      options.apply(next);
+    } catch (error) {
+      options.logger?.warn(
+        { err: error instanceof Error ? error.message : String(error) },
+        'SIGHUP: CORS reload rejected; keeping the previous policy',
+      );
+      return;
+    }
+    options.logger?.info({ cors: next }, 'SIGHUP: CORS policy reloaded');
+  };
+  proc.on('SIGHUP', onSighup);
+  return () => {
+    proc.removeListener('SIGHUP', onSighup);
+  };
+}
+
 export function attachSignalHandlers(
   drain: () => Promise<'drained' | 'timed_out'>,
   options: {
@@ -638,12 +686,21 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     },
   });
 
+  // `env` is the live object the proxy was started with, so a reload sees any
+  // change made to it (process.env by default).
+  const removeReloadHandler = attachCorsReloadHandler({
+    readEnv: () => env,
+    apply: (cors) => setProxyCors(app, cors),
+    logger: { info: (obj, msg) => app.log.info(obj, msg), warn: (obj, msg) => app.log.warn(obj, msg) },
+  });
+
   return {
     url: address,
     verifier,
     drain,
     close: async () => {
       removeSignalHandlers();
+      removeReloadHandler();
       await quotaSink?.close();
       await app.close();
     },
