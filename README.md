@@ -297,6 +297,9 @@ The container listens on port `8080` and exposes `GET /healthz` for
 readiness checks. Set `KEYLEASE_GATEWAY_SECRET` only on instances that should
 commit batched `use_call` quota updates on chain.
 
+A Kubernetes Deployment and Service example, including the Secret keys it
+expects, is in [`deploy/kubernetes/`](./deploy/kubernetes/README.md).
+
 The proxy serves plain HTTP. To expose it publicly, terminate TLS in nginx and
 set `KEYLEASE_TRUST_PROXY` to nginx's address only. The runbook has a complete
 server block, the headers to set and clear, and how to verify that
@@ -1199,6 +1202,10 @@ the Prometheus endpoint documented in [docs/proxy-reference.md](./docs/proxy-ref
 including every metric name, label and histogram bucket plus a scrape example.
 
 ### Responses
+
+The complete list of proxy-generated error codes, their HTTP statuses,
+retryability and `Retry-After` rules is in
+[Proxy reference: error codes](./docs/proxy-reference.md#error-codes).
 
 | Status | Meaning |
 | --- | --- |

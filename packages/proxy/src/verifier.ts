@@ -24,6 +24,7 @@ import type { SessionTokenPayload } from '@keylease/cli/token';
 import { LeaseNotFoundError, type LeaseState } from '@keylease/cli/soroban';
 import { DEFAULT_TTL_MS, TtlCache } from './cache.js';
 import type { QuotaSink } from './quota.js';
+import { LeaseRateLimiter } from './rate-limiter.js';
 
 export interface LeaseStateProvider {
   getLeaseState(leaseId: string): Promise<LeaseState>;
@@ -194,12 +195,6 @@ function nowSeconds(clock: () => number): number {
   return Math.floor(clock() / 1000);
 }
 
-interface TokenBucket {
-  tokens: number;
-  lastRefillMs: number;
-  lastAccessMs: number;
-}
-
 export class LeaseVerifier {
   private readonly provider: LeaseStateProvider;
   private readonly cache: TtlCache<LeaseState>;
@@ -217,7 +212,7 @@ export class LeaseVerifier {
   private readonly quotaSink: QuotaSink | undefined;
   private readonly calls = new Map<string, number>();
   private readonly inFlight = new Map<string, Promise<LeaseState>>();
-  private readonly rateLimitBuckets = new Map<string, TokenBucket>();
+  private readonly rateLimiter: LeaseRateLimiter;
   private readonly denialsByReason: Record<FailureReason, number> = createDenialCounters();
   private rpcCalls = 0;
   private rpcDown = false;
@@ -242,6 +237,10 @@ export class LeaseVerifier {
         clock: options.clock ?? Date.now,
       });
     this.clock = options.clock ?? Date.now;
+    this.rateLimiter = new LeaseRateLimiter({
+      limitPerMinute: this.rateLimitPerMinute,
+      clock: this.clock,
+    });
     this.clockSkewSeconds = options.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
     this.maxCounters = options.maxCounters ?? 10_000;
     this.quotaSink = options.quotaSink;
@@ -390,7 +389,7 @@ export class LeaseVerifier {
     }
 
     if (this.rateLimitPerMinute > 0) {
-      const rateCheck = this.checkRateLimit(lease.leaseId);
+      const rateCheck = this.rateLimiter.check(lease.leaseId);
       if (!rateCheck.allowed) {
         return this.deny(
           429,
@@ -416,11 +415,11 @@ export class LeaseVerifier {
     if (leaseId === undefined) {
       this.calls.clear();
       this.inFlight.clear();
-      this.rateLimitBuckets.clear();
+      this.rateLimiter.reset();
     } else {
       this.calls.delete(leaseId);
       this.inFlight.delete(this.cacheKey(leaseId));
-      this.rateLimitBuckets.delete(leaseId);
+      this.rateLimiter.reset(leaseId);
     }
   }
 
@@ -464,46 +463,6 @@ export class LeaseVerifier {
 
   private cacheKey(leaseId: string): string {
     return this.serviceId !== undefined ? `${this.serviceId}:${leaseId}` : leaseId;
-  }
-
-  private checkRateLimit(leaseId: string): { allowed: true } | { allowed: false; retryAfter: number } {
-    const now = this.clock();
-    let bucket = this.rateLimitBuckets.get(leaseId);
-    if (!bucket) {
-      bucket = {
-        tokens: this.rateLimitPerMinute,
-        lastRefillMs: now,
-        lastAccessMs: now,
-      };
-      this.rateLimitBuckets.set(leaseId, bucket);
-    } else {
-      const elapsedMs = Math.max(0, now - bucket.lastRefillMs);
-      const addedTokens = (elapsedMs * this.rateLimitPerMinute) / 60_000;
-      bucket.tokens = Math.min(this.rateLimitPerMinute, bucket.tokens + addedTokens);
-      bucket.lastRefillMs = now;
-      bucket.lastAccessMs = now;
-    }
-
-    this.pruneIdleBuckets(now);
-
-    if (bucket.tokens >= 1) {
-      bucket.tokens -= 1;
-      return { allowed: true };
-    }
-
-    const needed = 1 - bucket.tokens;
-    const msUntilRefill = (needed * 60_000) / this.rateLimitPerMinute;
-    const retryAfter = Math.max(1, Math.ceil(msUntilRefill / 1_000));
-    return { allowed: false, retryAfter };
-  }
-
-  private pruneIdleBuckets(now: number): void {
-    if (this.rateLimitBuckets.size < 10) return;
-    for (const [id, b] of this.rateLimitBuckets.entries()) {
-      if (now - b.lastAccessMs >= 60_000) {
-        this.rateLimitBuckets.delete(id);
-      }
-    }
   }
 
   private async resolveLease(leaseId: string): Promise<LeaseState> {

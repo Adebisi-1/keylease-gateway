@@ -75,6 +75,21 @@ packages and workspace remain at `0.1.0`.
 - `keylease settle` and `keylease revoke` ask for confirmation on interactive
   terminals, showing the action, lease id and service; `--yes` skips the prompt
   for scripted runs.
+- `deploy/kubernetes/`: sample ConfigMap, Deployment and Service for the proxy,
+  with `/healthz` liveness, `/readyz` readiness, Secret/ConfigMap environment
+  wiring, a Service that publishes unready addresses so a cold pod can warm
+  `/readyz`, and a 30-second termination grace period above the 10-second drain
+  timeout (#231).
+- `docs/proxy-reference.md`: every proxy error code with its HTTP status,
+  retryability and trigger conditions, example legacy and RFC 9457 bodies, and
+  `Retry-After` guidance; `scripts/proxy-errors-doc.test.mjs` keeps the table in
+  step with the implementation and golden fixtures (#227).
+- `docs/runbook.md` §3.9: a post-outage quota reconciliation procedure with
+  verified `keylease use-call` commands, duplicate-accounting guards, settlement
+  timing and a post-settlement balance checklist (#232).
+- `LeaseRateLimiter`: the per-lease token bucket extracted behind an injected
+  clock, with deterministic burst, refill, partial-refill and idle-eviction
+  tests instead of real sleeps (#226).
 
 ### Changed
 
