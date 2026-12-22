@@ -2,6 +2,7 @@
   "name": "@keylease/cli",
   "version": "0.1.0",
   "description": "KeyLease developer CLI: acquire on-chain Soroban API leases and mint session bearer tokens.",
+  "private": false,
   "license": "MIT",
   "type": "module",
   "bin": {

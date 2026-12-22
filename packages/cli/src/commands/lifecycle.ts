@@ -12,7 +12,7 @@
 import { createInterface } from 'node:readline';
 import type { Keypair } from '@stellar/stellar-sdk';
 import { ContractCallError, LeaseNotFoundError, SorobanClient, type LeaseState } from '../client/soroban.js';
-import { parseConsumerSecret, type NetworkArgs, type TransactionArgs } from './lease.js';
+import { parseConsumerSecret, type TransactionArgs } from './lease.js';
 import type { CliIo } from '../index.js';
 import type { Logger } from '../logger.js';
 import { CliError } from '../errors.js';
@@ -33,14 +33,14 @@ export interface RevokeArgs extends TransactionArgs {
   yes?: boolean;
 }
 
-export interface UseCallArgs extends NetworkArgs {
+export interface UseCallArgs extends TransactionArgs {
   lease: string;
   count: number;
   secret: string;
   json: boolean;
 }
 
-export interface ReleaseArgs extends NetworkArgs {
+export interface ReleaseArgs extends TransactionArgs {
   lease: string;
   secret: string;
   json: boolean;
@@ -90,7 +90,12 @@ function defaultClient(args: TransactionArgs, logger?: Logger): SorobanClient {
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  }, undefined, { fee: args.fee, timeout: args.timeout, logger });
+  }, undefined, {
+    fee: args.fee,
+    timeout: args.timeout,
+    txPollIntervalMs: args.pollIntervalMs,
+    logger,
+  });
 }
 
 export function renderLeaseOutcome(

@@ -40,6 +40,7 @@
  *   KEYLEASE_FORWARD_TRACE_HEADERS "true" to validate/forward W3C traceparent+tracestate (default: false)
  *   KEYLEASE_PROBLEM_JSON      "true" to return RFC 9457 application/problem+json bodies for proxy errors (default: false)
  *   KEYLEASE_METRICS_ENABLED "true" to expose Prometheus metrics on /metrics (default: false)
+ *   KEYLEASE_ADMIN_TOKEN    bearer token for POST /admin/cache/flush; unset disables it
  *   KEYLEASE_SHUTDOWN_TIMEOUT_MS shutdown drain timeout in ms (default: 10000)
  *   PORT / HOST              listen address (default: 8080 / 0.0.0.0)
  */
@@ -58,12 +59,14 @@ import {
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
 import { OnChainQuota, QuotaCapacityWarning, type QuotaSink } from './quota.js';
+import { PROXY_VERSION } from './version.js';
 
 export * from './cache.js';
 export * from './quota.js';
 export * from './rate-limiter.js';
 export * from './server.js';
 export * from './verifier.js';
+export * from './version.js';
 
 export interface ProxyEnv {
   KEYLEASE_UPSTREAM_URL?: string | undefined;
@@ -98,6 +101,7 @@ export interface ProxyEnv {
   KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS?: string | undefined;
   KEYLEASE_FORWARD_TRACE_HEADERS?: string | undefined;
   KEYLEASE_PROBLEM_JSON?: string | undefined;
+  KEYLEASE_ADMIN_TOKEN?: string | undefined;
   PORT?: string | undefined;
   HOST?: string | undefined;
 }
@@ -162,6 +166,8 @@ export interface ResolvedConfig {
   forwardTraceHeaders: boolean;
   /** Return RFC 9457 problem+json bodies for proxy errors. */
   problemJson: boolean;
+  /** Bearer token for the admin cache-flush endpoint; null disables it. */
+  adminToken: string | null;
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -445,6 +451,7 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     circuitBreakerCooldownMs,
     forwardTraceHeaders: env.KEYLEASE_FORWARD_TRACE_HEADERS === 'true',
     problemJson: env.KEYLEASE_PROBLEM_JSON === 'true',
+    adminToken: env.KEYLEASE_ADMIN_TOKEN?.trim() || null,
   };
 }
 
@@ -482,6 +489,7 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,
     problemJson: config.problemJson,
+    adminApiEnabled: config.adminToken !== null,
   };
 }
 
@@ -609,13 +617,14 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,
     problemJson: config.problemJson,
+    adminToken: config.adminToken,
     quotaSink: quotaSink instanceof OnChainQuota ? quotaSink : undefined,
     logger: true,
   });
-  app.log.info({ config: describeConfig(config) }, 'configuration');
+  app.log.info({ version: PROXY_VERSION, config: describeConfig(config) }, 'configuration');
 
   const address = await app.listen({ host: config.host, port: config.port });
-  app.log.info(`listening on ${address}`);
+  app.log.info(`keylease-proxy ${PROXY_VERSION} listening on ${address}`);
 
   const drain = async (timeoutMs = config.shutdownTimeoutMs): Promise<'drained' | 'timed_out'> => {
     const outcome = await drainProxyServer(app, timeoutMs);

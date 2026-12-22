@@ -48,6 +48,11 @@ const DEFAULT_TX_POLL_ATTEMPTS = 30;
 const DEFAULT_TX_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_TX_TIMEOUT_SECONDS = 60;
 
+/** Smallest accepted transaction polling interval in milliseconds. */
+export const MIN_POLL_INTERVAL_MS = 100;
+/** Largest accepted transaction polling interval in milliseconds. */
+export const MAX_POLL_INTERVAL_MS = 60_000;
+
 /**
  * Simulation-only source account. Read calls do not require a funded account,
  * and reusing a constant keeps `get_lease` free of `getAccount` round trips.
@@ -144,6 +149,11 @@ export interface CreateLeaseResult {
   txHash: string;
 }
 
+export interface RegisterServiceResult {
+  txHash: string;
+  service: ServiceState;
+}
+
 /**
  * The subset of `rpc.Server` this client relies on. `rpc.Server` satisfies it
  * structurally, and tests can supply any object with the same shape.
@@ -221,6 +231,7 @@ export interface SorobanClientOptions {
   /** Envelope timeout in seconds. Defaults to 60 seconds. */
   timeout?: number;
   txPollAttempts?: number;
+  /** Polling interval in milliseconds; defaults to 1000. */
   txPollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   /** Receives `--verbose` diagnostics (RPC methods, attempts, durations). Default: silent. */
@@ -282,13 +293,21 @@ async function withRetry<T>(operation: () => Promise<T>, sleep: (ms: number) => 
 
 /**
  * Sleeps for `ms` milliseconds, but resolves early with `'interrupted'` if the
- * `interrupt` promise resolves first (e.g. a SIGINT was received). The
- * underlying timer is always cleared, even when the sleep is interrupted.
+ * `interrupt` promise resolves first (e.g. a SIGINT was received). A custom
+ * `sleep` lets callers inject timing; the default timer is always cleared, even
+ * when the sleep is interrupted.
  */
 async function interruptibleSleep(
   ms: number,
   interrupt: Promise<void>,
+  sleep?: (ms: number) => Promise<void>,
 ): Promise<'slept' | 'interrupted'> {
+  if (sleep !== undefined && sleep !== defaultSleep) {
+    return Promise.race([
+      sleep(ms).then(() => 'slept' as const),
+      interrupt.then(() => 'interrupted' as const),
+    ]);
+  }
   let timer: NodeJS.Timeout | undefined;
   const slept = new Promise<'slept'>((resolve) => {
     timer = setTimeout(() => resolve('slept'), ms);
@@ -528,17 +547,35 @@ export function mapContractError(code: number | null): ErrorMessage {
         nextStep: 'You do not have permission for this operation. Check that you are using the correct account.',
       };
     case 15:
-      return { message: 'The contract cannot be its own lease consumer', nextStep: 'Use the funded consumer account that will own the lease and receive refunds.' };
+      return {
+        message: 'The contract cannot be its own lease consumer',
+        nextStep: 'Use the funded consumer account that will own the lease and receive refunds.',
+      };
     case 16:
-      return { message: 'Settlement batch exceeds the contract limit', nextStep: 'Submit at most 50 lease IDs in each settle_many invocation.' };
+      return {
+        message: 'Settlement batch exceeds the contract limit',
+        nextStep: 'Submit at most 50 lease IDs in each settle_many invocation.',
+      };
     case 17:
-      return { message: 'Invalid service identifier', nextStep: 'Use 1–64 ASCII letters, digits, hyphens, underscores or dots.' };
+      return {
+        message: 'Invalid service identifier',
+        nextStep: 'Use 1–64 ASCII letters, digits, hyphens, underscores or dots.',
+      };
     case 18:
-      return { message: 'Admin and gateway must be different accounts', nextStep: 'Initialize with separate administrative and quota-committing accounts.' };
+      return {
+        message: 'Admin and gateway must be different accounts',
+        nextStep: 'Initialize with separate administrative and quota-committing accounts.',
+      };
     case 19:
-      return { message: 'New leases are paused by the administrator', nextStep: 'Contact the operator; existing leases can still be served, revoked and settled.' };
+      return {
+        message: 'New leases are paused by the administrator',
+        nextStep: 'Contact the operator; existing leases can still be served, revoked and settled.',
+      };
     case 20:
-      return { message: 'Contract already runs this wasm hash', nextStep: 'Upload and pass a new wasm hash if you intend to upgrade the contract.' };
+      return {
+        message: 'Contract already runs this wasm hash',
+        nextStep: 'Upload and pass a new wasm hash if you intend to upgrade the contract.',
+      };
     default:
       return {
         message: 'An unknown contract error occurred',
@@ -568,6 +605,16 @@ export class SorobanClient {
     ) {
       throw new SorobanError(`transaction timeout must be a positive safe integer in seconds, got ${options.timeout}`);
     }
+    if (
+      options.txPollIntervalMs !== undefined &&
+      (!Number.isSafeInteger(options.txPollIntervalMs) ||
+        options.txPollIntervalMs < MIN_POLL_INTERVAL_MS ||
+        options.txPollIntervalMs > MAX_POLL_INTERVAL_MS)
+    ) {
+      throw new SorobanError(
+        `transaction poll interval must be an integer between ${MIN_POLL_INTERVAL_MS} and ${MAX_POLL_INTERVAL_MS} ms, got ${options.txPollIntervalMs}`,
+      );
+    }
     this.server = options.server;
     this.contractId = options.contractId;
     this.networkPassphrase = options.networkPassphrase;
@@ -587,7 +634,10 @@ export class SorobanClient {
   static fromEnv(
     env: ClientEnv = process.env,
     serverFactory: (url: string) => SorobanRpc = createRpcServer,
-    transactionOptions: Pick<SorobanClientOptions, 'fee' | 'timeout' | 'logger'> = {},
+    transactionOptions: Pick<
+      SorobanClientOptions,
+      'fee' | 'timeout' | 'txPollIntervalMs' | 'logger'
+    > = {},
   ): SorobanClient {
     const networkName = env.KEYLEASE_NETWORK ?? 'testnet';
     const network = NETWORKS[networkName];
@@ -737,11 +787,23 @@ export class SorobanClient {
     service: string,
     pricePerCall: number,
   ): Promise<ServiceState> {
+    return (await this.registerServiceWithTxHash(provider, service, pricePerCall)).service;
+  }
+
+  /**
+   * Provider-side service registration / price update, returning the submitted
+   * transaction hash together with the resulting service state.
+   */
+  async registerServiceWithTxHash(
+    provider: Keypair,
+    service: string,
+    pricePerCall: number,
+  ): Promise<RegisterServiceResult> {
     validateServiceId(service);
     if (!Number.isSafeInteger(pricePerCall) || pricePerCall <= 0) {
       throw new SorobanError(`price per call must be a positive integer, got ${pricePerCall}`);
     }
-    const { returnValue } = await this.invoke({
+    const { txHash, returnValue } = await this.invoke({
       signer: provider,
       method: 'register_service',
       args: [
@@ -751,7 +813,7 @@ export class SorobanClient {
       ],
     });
     if (!returnValue) throw new SorobanError('register_service returned no service');
-    return parseServiceState(returnValue);
+    return { txHash, service: parseServiceState(returnValue) };
   }
 
   /** Provider-side pause (`active = false`) or resume (`active = true`) of a service. */
@@ -950,7 +1012,7 @@ export class SorobanClient {
           return result;
         }
         if (attempt < this.txPollAttempts - 1) {
-          const outcome = await interruptibleSleep(this.txPollIntervalMs, interrupt);
+          const outcome = await interruptibleSleep(this.txPollIntervalMs, interrupt, this.sleep);
           if (outcome === 'interrupted') {
             throw new TransactionInterruptedError(hash);
           }

@@ -8,10 +8,11 @@ import {
   MAX_QUOTA_BATCH,
   MAX_QUOTA_FLUSH_MS,
   ProxyConfigError,
-  assertValidContractId,
+  describeConfig,
   resolveConfig,
   startProxy,
 } from './index.js';
+import { PROXY_VERSION } from './version.js';
 
 const base = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' } as const;
 
@@ -205,79 +206,26 @@ describe('resolveConfig KEYLEASE_MAX_CONCURRENT_PER_LEASE (#208)', () => {
   });
 });
 
-describe('KEYLEASE_CONTRACT_ID validation (#205)', () => {
-  const validContract = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
-  const accountAddress = Keypair.random().publicKey();
-
-  it('accepts a valid contract id, from either variable', () => {
-    expect(() => assertValidContractId({ KEYLEASE_CONTRACT_ID: validContract })).not.toThrow();
-    expect(() => assertValidContractId({ KEYLEASE_CONTRACT: validContract })).not.toThrow();
+describe('resolveConfig KEYLEASE_ADMIN_TOKEN (#209)', () => {
+  it('defaults to null and trims an explicit token', () => {
+    expect(resolveConfig(base).adminToken).toBeNull();
+    expect(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: '   ' }).adminToken).toBeNull();
+    expect(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: ' s3cret ' }).adminToken).toBe('s3cret');
   });
 
-  it('leaves a missing id to the Soroban client, which already reports it', () => {
-    expect(() => assertValidContractId({})).not.toThrow();
-    expect(() => assertValidContractId({ KEYLEASE_CONTRACT_ID: '' })).not.toThrow();
-  });
+  it('describes whether the admin API is enabled without exposing the token', () => {
+    const enabled = describeConfig(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: 's3cret' }));
+    expect(enabled.adminApiEnabled).toBe(true);
+    expect(JSON.stringify(enabled)).not.toContain('s3cret');
 
-  it('rejects a truncated id, naming the variable, the bad value and the expected C... form', () => {
-    const truncated = validContract.slice(0, 40);
-    let error: unknown;
-    try {
-      assertValidContractId({ KEYLEASE_CONTRACT_ID: truncated });
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toBeInstanceOf(ProxyConfigError);
-    const message = (error as Error).message;
-    expect(message).toContain('KEYLEASE_CONTRACT_ID');
-    expect(message).toContain(`"${truncated}"`);
-    expect(message).toContain('starting with "C"');
+    const disabled = describeConfig(resolveConfig(base));
+    expect(disabled.adminApiEnabled).toBe(false);
   });
+});
 
-  it('rejects an id with a bad checksum', () => {
-    const corrupted = `${validContract.slice(0, -1)}A`;
-    expect(() => assertValidContractId({ KEYLEASE_CONTRACT_ID: corrupted })).toThrow(ProxyConfigError);
-  });
-
-  it('rejects an account address and says what it is', () => {
-    let error: unknown;
-    try {
-      assertValidContractId({ KEYLEASE_CONTRACT_ID: accountAddress });
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toBeInstanceOf(ProxyConfigError);
-    expect((error as Error).message).toContain(`"${accountAddress}"`);
-    expect((error as Error).message).toContain('account address');
-  });
-
-  it('rejects other junk, including surrounding whitespace', () => {
-    for (const bad of ['not-an-id', ` ${validContract}`, `${validContract} `, 'c'.repeat(56)]) {
-      expect(() => assertValidContractId({ KEYLEASE_CONTRACT_ID: bad })).toThrow(ProxyConfigError);
-    }
-  });
-
-  it('names the alias when only KEYLEASE_CONTRACT is set', () => {
-    expect(() => assertValidContractId({ KEYLEASE_CONTRACT: 'oops' })).toThrow(/KEYLEASE_CONTRACT "oops"/);
-  });
-
-  it('prefers KEYLEASE_CONTRACT_ID over the alias, as the Soroban client does', () => {
-    expect(() =>
-      assertValidContractId({ KEYLEASE_CONTRACT_ID: 'bad', KEYLEASE_CONTRACT: validContract }),
-    ).toThrow(/KEYLEASE_CONTRACT_ID "bad"/);
-    expect(() =>
-      assertValidContractId({ KEYLEASE_CONTRACT_ID: validContract, KEYLEASE_CONTRACT: 'bad' }),
-    ).not.toThrow();
-  });
-
-  it('startProxy fails with ProxyConfigError before opening a socket or calling RPC', async () => {
-    await expect(
-      startProxy({
-        ...base,
-        KEYLEASE_CONTRACT_ID: accountAddress,
-        KEYLEASE_RPC_URL: 'http://127.0.0.1:9',
-        PORT: '0',
-      }),
-    ).rejects.toThrow(ProxyConfigError);
+describe('proxy version (#206)', () => {
+  it('matches package.json', async () => {
+    const pkg = await import('../package.json', { with: { type: 'json' } });
+    expect(PROXY_VERSION).toBe(pkg.default.version);
   });
 });

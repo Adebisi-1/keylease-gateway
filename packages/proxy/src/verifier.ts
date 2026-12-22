@@ -150,6 +150,13 @@ export interface VerifierStats {
   counters: number;
 }
 
+/** Result of clearing cached lease state through the admin flush hook. */
+export interface CacheFlushResult {
+  cacheEntries: number;
+  denialEntries: number;
+  inFlight: number;
+}
+
 const BEARER_PATTERN = /^Bearer[ \t]+([^,\s]+)$/i;
 export const MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 60 * 60;
 export const DEFAULT_CLOCK_SKEW_SECONDS = 60;
@@ -212,6 +219,8 @@ export class LeaseVerifier {
   private readonly quotaSink: QuotaSink | undefined;
   private readonly calls = new Map<string, number>();
   private readonly inFlight = new Map<string, Promise<LeaseState>>();
+  /** Incremented on flush so pre-flush flights cannot repopulate the cache. */
+  private cacheGeneration = 0;
   private readonly rateLimiter: LeaseRateLimiter;
   private readonly denialsByReason: Record<FailureReason, number> = createDenialCounters();
   private rpcCalls = 0;
@@ -283,7 +292,7 @@ export class LeaseVerifier {
           401,
           expired ? 'token_expired' : 'invalid_token',
           error.code === 'token_not_yet_valid'
-            ? 'session token issued-at is in the future beyond allowed clock skew'
+            ? 'session token is not valid yet: issued-at is in the future beyond allowed clock skew'
             : error.message,
           extractSafeTokenIdentifiers(token),
         );
@@ -310,7 +319,7 @@ export class LeaseVerifier {
       return this.deny(
         401,
         'token_expired',
-        'session token issued-at is in the future beyond allowed clock skew',
+        'session token is not valid yet: issued-at is in the future beyond allowed clock skew',
         tokenIds,
       );
     }
@@ -433,6 +442,24 @@ export class LeaseVerifier {
     };
   }
 
+  /**
+   * Clears cached lease and denial state and resets in-flight entries. Any
+   * fetch that started before the flush is not allowed to repopulate the
+   * cache when it completes.
+   */
+  flushCache(): CacheFlushResult {
+    const result: CacheFlushResult = {
+      cacheEntries: this.cache.size,
+      denialEntries: this.denialCache.size,
+      inFlight: this.inFlight.size,
+    };
+    this.cacheGeneration += 1;
+    this.cache.clear();
+    this.denialCache.clear();
+    this.inFlight.clear();
+    return result;
+  }
+
   private deny(
     status: 401 | 403 | 429 | 503,
     reason: FailureReason,
@@ -479,24 +506,31 @@ export class LeaseVerifier {
       return inFlightPromise;
     }
 
+    const generation = this.cacheGeneration;
     const flight = (async () => {
       this.rpcCalls += 1;
       try {
         const lease = await this.provider.getLeaseState(leaseId);
         this.rpcDown = false;
-        // Never cache past the lease's own expiry; non-positive TTLs are not cached.
-        const untilExpiryMs = lease.expiresAt * 1000 - this.clock();
-        this.cache.set(key, lease, Math.min(this.cacheTtlMs, untilExpiryMs));
+        if (generation === this.cacheGeneration) {
+          // Never cache past the lease's own expiry; non-positive TTLs are not cached.
+          const untilExpiryMs = lease.expiresAt * 1000 - this.clock();
+          this.cache.set(key, lease, Math.min(this.cacheTtlMs, untilExpiryMs));
+        }
         return lease;
       } catch (error) {
         if (isLeaseNotFound(error)) {
-          this.denialCache.set(key, true, Math.min(this.cacheTtlMs, 5_000));
+          if (generation === this.cacheGeneration) {
+            this.denialCache.set(key, true, Math.min(this.cacheTtlMs, 5_000));
+          }
         } else {
           this.rpcDown = true;
         }
         throw error;
       } finally {
-        this.inFlight.delete(key);
+        if (generation === this.cacheGeneration) {
+          this.inFlight.delete(key);
+        }
       }
     })();
 

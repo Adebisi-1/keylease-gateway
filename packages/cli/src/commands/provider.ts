@@ -2,7 +2,12 @@
  * Provider-side service management commands for `keylease-core`.
  */
 import type { Keypair } from '@stellar/stellar-sdk';
-import { ContractCallError, SorobanClient, type ServiceState } from '../client/soroban.js';
+import {
+  ContractCallError,
+  SorobanClient,
+  type RegisterServiceResult,
+  type ServiceState,
+} from '../client/soroban.js';
 import { CliError } from '../errors.js';
 import type { CliIo } from '../index.js';
 import type { Logger } from '../logger.js';
@@ -21,6 +26,20 @@ export interface SetServiceActiveDeps {
   logger?: Logger;
 }
 
+export interface RegisterServiceArgs extends TransactionArgs {
+  service: string;
+  /** Price per call in token smallest units. */
+  price: number;
+  secret: string;
+  json: boolean;
+}
+
+export interface RegisterServiceDeps {
+  createClient?: (args: RegisterServiceArgs) => Pick<SorobanClient, 'registerServiceWithTxHash'>;
+  /** `--verbose` diagnostics for the default Soroban client. */
+  logger?: Logger;
+}
+
 function defaultClient(
   args: SetServiceActiveArgs,
   logger?: Logger,
@@ -32,15 +51,40 @@ function defaultClient(
       KEYLEASE_CONTRACT_ID: args.contract,
     },
     undefined,
-    { fee: args.fee, timeout: args.timeout, logger },
+    {
+      fee: args.fee,
+      timeout: args.timeout,
+      txPollIntervalMs: args.pollIntervalMs,
+      logger,
+    },
+  );
+}
+
+function defaultRegisterClient(
+  args: RegisterServiceArgs,
+  logger?: Logger,
+): Pick<SorobanClient, 'registerServiceWithTxHash'> {
+  return SorobanClient.fromEnv(
+    {
+      KEYLEASE_NETWORK: args.network,
+      KEYLEASE_RPC_URL: args.rpc,
+      KEYLEASE_CONTRACT_ID: args.contract,
+    },
+    undefined,
+    {
+      fee: args.fee,
+      timeout: args.timeout,
+      txPollIntervalMs: args.pollIntervalMs,
+      logger,
+    },
   );
 }
 
 /**
- * Turns a failed `set_service_active` into operator guidance. Only the provider
- * that registered a service may change its active flag.
+ * Turns a failed provider-authenticated call into operator guidance. Only the
+ * provider that registered a service may change or re-register it.
  */
-export function describeSetServiceActiveError(error: unknown, service: string): string | null {
+export function describeProviderAuthError(error: unknown, service: string): string | null {
   if (error instanceof ContractCallError && error.code === 14) {
     return `the signer is not the provider of service "${service}" (Unauthorized); pass the provider account's --secret`;
   }
@@ -55,6 +99,9 @@ export function describeSetServiceActiveError(error: unknown, service: string): 
   }
   return null;
 }
+
+/** Backwards-compatible alias for the `set-service-active` guidance helper. */
+export const describeSetServiceActiveError = describeProviderAuthError;
 
 function renderServiceState(state: ServiceState, io: CliIo, json: boolean): void {
   if (json) {
@@ -115,5 +162,88 @@ export async function setServiceActiveCommand(
   }
 
   renderServiceState(state, io, args.json);
+  return 0;
+}
+
+function renderRegisteredService(
+  result: RegisterServiceResult,
+  io: CliIo,
+  json: boolean,
+): void {
+  const { service, txHash } = result;
+  if (json) {
+    io.out(
+      JSON.stringify(
+        {
+          tx_hash: txHash,
+          service: {
+            service: service.service,
+            provider: service.provider,
+            active: service.active,
+            price_per_call: service.pricePerCall,
+            ...(service.leaseCount === undefined ? {} : { lease_count: service.leaseCount }),
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  io.out(`Registered service "${service.service}"`);
+  io.out(`  provider   : ${service.provider}`);
+  io.out(`  price/call : ${service.pricePerCall}`);
+  io.out(`  active     : ${service.active ? 'yes' : 'no'}`);
+  if (service.leaseCount !== undefined) io.out(`  leases     : ${service.leaseCount}`);
+  io.out(`  tx hash    : ${txHash}`);
+}
+
+/**
+ * `keylease register-service --service <id> --price <amount> --secret <provider-seed>`
+ *
+ * Calls `register_service` on `keylease-core`. `--price` is denominated in
+ * token smallest units and must be a positive integer; the contract rejects
+ * zero and prices above its documented maximum.
+ */
+export async function registerServiceCommand(
+  args: RegisterServiceArgs,
+  io: CliIo,
+  deps: RegisterServiceDeps = {},
+): Promise<number> {
+  if (!Number.isSafeInteger(args.price) || args.price < 0) {
+    throw new CliError(
+      `--price must be a non-negative integer in token smallest units, got ${args.price}`,
+      'invalid_price',
+    );
+  }
+  if (args.price === 0) {
+    throw new CliError('--price must be greater than 0 in token smallest units', 'invalid_price');
+  }
+
+  const provider: Keypair = parseConsumerSecret(args.secret);
+  const client = deps.createClient
+    ? deps.createClient(args)
+    : defaultRegisterClient(args, deps.logger);
+
+  let result: RegisterServiceResult;
+  try {
+    result = await client.registerServiceWithTxHash(provider, args.service, args.price);
+  } catch (error) {
+    if (error instanceof ContractCallError && error.code === 12) {
+      throw new CliError(
+        '--price must be greater than 0 and within the contract price limit',
+        'invalid_price',
+      );
+    }
+    if (error instanceof ContractCallError && error.code === 17) {
+      throw new CliError(`invalid service id "${args.service}"`, 'invalid_option');
+    }
+    const guidance = describeProviderAuthError(error, args.service);
+    if (guidance !== null) throw new CliError(guidance, 'auth_failure', 1);
+    throw error;
+  }
+
+  renderRegisteredService(result, io, args.json);
   return 0;
 }

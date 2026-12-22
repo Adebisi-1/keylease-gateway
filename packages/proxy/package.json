@@ -2,6 +2,7 @@
   "name": "@keylease/proxy",
   "version": "0.1.0",
   "description": "KeyLease edge reverse proxy: verifies Soroban lease bearer tokens and gates access to upstream APIs.",
+  "private": false,
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

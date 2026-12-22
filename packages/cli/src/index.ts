@@ -56,7 +56,10 @@ import {
   type ServicesDeps,
 } from './commands/services.js';
 import {
+  registerServiceCommand,
   setServiceActiveCommand,
+  type RegisterServiceArgs,
+  type RegisterServiceDeps,
   type SetServiceActiveArgs,
   type SetServiceActiveDeps,
 } from './commands/provider.js';
@@ -80,7 +83,7 @@ import {
 import { CliError } from './errors.js';
 import { renderError } from './error-renderer.js';
 import { createDebugLogger, elapsedMs, noopLogger, redactUrl, type Logger } from './logger.js';
-import { validateServiceId, TransactionInterruptedError } from './client/soroban.js';
+import { validateServiceId, TransactionInterruptedError, MAX_POLL_INTERVAL_MS, MIN_POLL_INTERVAL_MS } from './client/soroban.js';
 
 export { CliError, redactToken } from './errors.js';
 
@@ -116,6 +119,7 @@ export type CommandName =
   | 'sessions'
   | 'services'
   | 'set-service-active'
+  | 'register-service'
   | 'completions'
   | 'doctor';
 
@@ -138,6 +142,7 @@ export type Invocation =
   | { command: 'import-sessions'; args: ImportSessionsArgs }
   | { command: 'services'; args: ServicesArgs }
   | { command: 'set-service-active'; args: SetServiceActiveArgs }
+  | { command: 'register-service'; args: RegisterServiceArgs }
   | { command: 'doctor'; args: DoctorArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
@@ -158,6 +163,7 @@ export interface RunDeps {
   services?: ServicesDeps;
   'set-service-active'?: SetServiceActiveDeps;
   setServiceActive?: SetServiceActiveDeps;
+  'register-service'?: RegisterServiceDeps;
   doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
@@ -171,6 +177,7 @@ export interface RunDeps {
 
 const OPTION_SPEC = {
   service: { type: 'string' },
+  price: { type: 'string' },
   calls: { type: 'string' },
   count: { type: 'string' },
   duration: { type: 'string' },
@@ -182,6 +189,7 @@ const OPTION_SPEC = {
   limit: { type: 'string' },
   fee: { type: 'string' },
   timeout: { type: 'string' },
+  'poll-interval': { type: 'string' },
   'index-timeout': { type: 'string' },
   'wait-for-index': { type: 'boolean' },
   'include-tokens': { type: 'boolean' },
@@ -280,6 +288,7 @@ const KNOWN_COMMANDS = [
   'import-sessions',
   'services',
   'set-service-active',
+  'register-service',
   'doctor',
   'completions',
   'help',
@@ -383,6 +392,24 @@ function parsePositiveInt(raw: string, name: keyof ParsedOptions): number {
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new CliError(`--${name} must be a positive integer, got "${raw}"`, 'invalid_option');
+  }
+  return parsed;
+}
+
+function parsePollIntervalMs(values: ParsedOptions): number | undefined {
+  const raw = optionalString(values, 'poll-interval');
+  if (raw === undefined) return undefined;
+  const range = `${MIN_POLL_INTERVAL_MS}-${MAX_POLL_INTERVAL_MS} ms`;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new CliError(`--poll-interval must be an integer from ${range}, got "${raw}"`, 'invalid_option');
+  }
+  const parsed = Number(raw);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_POLL_INTERVAL_MS ||
+    parsed > MAX_POLL_INTERVAL_MS
+  ) {
+    throw new CliError(`--poll-interval must be an integer from ${range}, got "${raw}"`, 'invalid_option');
   }
   return parsed;
 }
@@ -494,11 +521,14 @@ function transactionArgs(values: ParsedOptions): {
   contract?: string | undefined;
   fee?: number | undefined;
   timeout?: number | undefined;
+  pollIntervalMs?: number | undefined;
 } {
+  const pollIntervalMs = parsePollIntervalMs(values);
   return {
     ...networkArgs(values),
     fee: optionalPositiveInt(values, 'fee'),
     timeout: optionalPositiveInt(values, 'timeout'),
+    ...(pollIntervalMs === undefined ? {} : { pollIntervalMs }),
   };
 }
 
@@ -714,6 +744,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     }
     case 'use-call': {
       ensureNoPositionals(positionals);
+      const pollIntervalMs = parsePollIntervalMs(values);
       return {
         command: 'use-call',
         args: {
@@ -722,11 +753,13 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           count: requirePositiveInt(values, 'count'),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(pollIntervalMs === undefined ? {} : { pollIntervalMs }),
         },
       };
     }
     case 'release': {
       ensureNoPositionals(positionals);
+      const pollIntervalMs = parsePollIntervalMs(values);
       return {
         command: 'release',
         args: {
@@ -734,6 +767,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireString(values, 'lease'),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(pollIntervalMs === undefined ? {} : { pollIntervalMs }),
         },
       };
     }
@@ -866,6 +900,25 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         },
       };
     }
+    case 'register-service': {
+      ensureNoPositionals(positionals);
+      const service = requireString(values, 'service');
+      requireValidService(service);
+      const price = optionalNonNegativeInt(values, 'price');
+      if (price === undefined) {
+        throw new CliError('--price is required', 'missing_option');
+      }
+      return {
+        command: 'register-service',
+        args: {
+          ...transactionArgs(values),
+          service,
+          price,
+          secret: requireString(values, 'secret'),
+          json: values.json === true,
+        },
+      };
+    }
     case 'doctor': {
       ensureNoPositionals(positionals);
       return {
@@ -900,7 +953,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         : [...KNOWN_COMMANDS, ...knownOptionNames()];
       const suggestions = closestSuggestions(rawCommand, candidates);
       throw new CliError(
-        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions, services, set-service-active or completions)` +
+        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions, services, set-service-active, register-service or completions)` +
           formatSuggestion(suggestions),
         'unknown_command',
       );
@@ -936,78 +989,115 @@ export function wrapLines(text: string, width: number = WRAP_WIDTH): string[] {
   return lines;
 }
 
+/** Wraps each help line at `width` columns while preserving its indentation. */
+function wrapHelpText(text: string, width: number = WRAP_WIDTH): string {
+  return text
+    .split('\n')
+    .flatMap((line) => {
+      if (line.length <= width) return [line];
+      const indent = /^[ \t]*/.exec(line)?.[0] ?? '';
+      return wrapLines(line.slice(indent.length), width - indent.length).map(
+        (part) => `${indent}${part}`,
+      );
+    })
+    .join('\n');
+}
+
 export function renderHelp(): string {
-  return `${CLI_NAME} ${CLI_VERSION} - Soroban lease manager for KeyLease gateways
+  return wrapHelpText(`${CLI_NAME} ${CLI_VERSION} - Soroban lease manager for KeyLease gateways
 
 Usage:
-  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>] [--wait-for-index] [--index-timeout <duration>]
+  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs>
+    --secret <key> [--fee <stroops>] [--timeout <seconds>] [--wait-for-index]
+    [--index-timeout <duration>]
   ${CLI_NAME} quote   (--service <id> --calls <count> | --all [--calls <count>])
-  ${CLI_NAME} env     --service <id> [--file <path>]
-  ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
+  ${CLI_NAME} env     --service <id> [--file <path>] [--export] [--unset]
+  ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain]
+    | --all
   ${CLI_NAME} decode-token <token> [--json]
-  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
-  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key>
+    [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key>
+    [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
   ${CLI_NAME} config  show [--json]
   ${CLI_NAME} config  init [--force]
-  ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} sessions [--prune] [--remove <id>[,<id>...]] [--json]
   ${CLI_NAME} export-sessions [--include-tokens] [--output <path>] [--json]
   ${CLI_NAME} import-sessions --file <path> [--replace] [--json]
   ${CLI_NAME} services [list] [--start <n>] [--limit <n>]
-  ${CLI_NAME} set-service-active --service <id> --active true|false --secret <key>
-  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
+  ${CLI_NAME} set-service-active --service <id> --active true|false
+    --secret <key>
+  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>]
+    [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
 Commands:
-  acquire     Prepay a lease in keylease-core escrow and mint a session bearer token
-  env         Write the temporary session keys of an acquired lease into a local .env
+  acquire     Prepay keylease-core escrow and mint a session bearer token
+  env         Write temporary session keys of an acquired lease into .env
   status      Inspect an on-chain lease, or verify a session token offline
   decode-token Decode a session token offline without verifying its signature
-  settle      Settle an expired/exhausted lease: pay the provider, refund the consumer
+  settle      Settle an expired/exhausted lease: pay provider, refund consumer
   revoke      End a lease early and refund its unused calls
   use-call    Commit served calls on chain as the registered gateway
   release     Release an expired lease to claim the consumer refund
-  whoami      Show the resolved network, contract, consumer key and stored leases
+  whoami      Show resolved network, contract, consumer key and stored leases
   config      Show resolved configuration or write a starter .keyleaserc.json
   sessions    List locally stored leases or prune expired entries
   export-sessions Export non-expired sessions to a secure JSON file
   import-sessions Import and validate sessions from a JSON file
   services    List registered services and their price per call
   set-service-active Pause or resume a service as its provider
-  doctor      Check config, session store, RPC reachability and contract existence
+  doctor      Check config, sessions, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
 Options:
-  --service <id>              Service identifier the lease is scoped to (default: .keyleaserc.json);
-                              --service, --secret, --rpc and --contract reject empty values as missing
+  --service <id>              Service identifier (default: .keyleaserc.json);
+                              --service, --secret, --rpc and --contract
+                              reject empty values as missing
   --calls <count>             Number of API calls the lease authorises
-  --duration <secs>           Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
+  --duration <secs>           Lease lifetime in seconds
+                              (min: ${MIN_DURATION_SECONDS},
+                              max: ${MAX_DURATION_SECONDS} / 365 days)
   --secret <key>              Stellar secret seed (S...) of the consumer account
-  --lease <id>                On-chain lease id (repeatable or comma-separated for settle/revoke)
-  --fee <stroops>             Transaction inclusion fee in stroops (positive integer)
-  --timeout <seconds>         Transaction envelope timeout (positive integer; default: 60)
-  --wait-for-index            Wait until the acquired lease appears in consumer leases index
-  --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms; default: 30s)
-  --dry-run                   Quote the price of --calls without signing or submitting
+  --lease <id>                On-chain lease id (repeatable or comma-separated
+                              for settle/revoke)
+  --fee <stroops>             Transaction inclusion fee in stroops
+                              (positive integer)
+  --timeout <seconds>         Transaction envelope timeout (positive integer;
+                              default: 60)
+  --wait-for-index            Wait until the acquired lease appears in
+                              consumer leases index
+  --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms;
+                              default: 30s)
+  --dry-run                   Quote --calls without signing or submitting
   --lease <id>                On-chain lease id (decimal u64)
   --token <token>             Session bearer token to verify offline
   --check-chain               Check the token's current lease over Soroban RPC
-  --all                       Summarise usage of stored unexpired leases (status) or quote all services (quote)
-  --file <path>               Target env file for "env" (default: .env) or input JSON for "import-sessions"
-  --output <path>             Destination file path for "export-sessions" (requires 0600 or narrower permissions)
-  --include-tokens            Include unredacted session tokens when running "export-sessions"
-  --replace                   Allow "import-sessions" to overwrite existing lease IDs
-  --unset                     Remove the KeyLease session keys from the env file (for "env")
+  --all                       Summarise stored unexpired leases (status) or
+                              quote all services (quote)
+  --file <path>               Target env file for "env" (default: .env) or
+                              input JSON for "import-sessions"
+  --output <path>             Destination for "export-sessions" (requires
+                              0600 or narrower permissions)
+  --include-tokens            Include unredacted session tokens for
+                              "export-sessions"
+  --replace                   Allow "import-sessions" to overwrite lease IDs
+  --export                    Write session keys for "env"
+  --unset                     Remove KeyLease session keys (for "env")
+  --remove <id>               Remove sessions (repeatable or comma-separated)
   --network <name>            testnet | mainnet | local (default: testnet)
   --rpc <url>                 Soroban RPC endpoint override
   --contract <id>             keylease-core contract id override
   --prune                     Remove expired sessions (for "sessions")
   --json                      Machine-readable JSON output
-  --quiet                     Suppress human-readable success output (errors still go to stderr)
-  --verbose                   Print debug diagnostics (network, RPC calls, polling) to stderr
+  --quiet                     Suppress human-readable success output
+                              (errors still go to stderr)
+  --verbose                   Print debug diagnostics (network, RPC calls,
+                              polling) to stderr
   -h, --help                  Show this help
 
 Error reference:
@@ -1017,7 +1107,7 @@ Error reference:
 Configuration:
   .keyleaserc.json in the working directory may set network, rpc, contract and
   defaultService. Precedence: flag > KEYLEASE_* environment > file > default.
-`;
+`);
 }
 
 export const consoleIo: CliIo = {
@@ -1195,6 +1285,11 @@ export async function run(
         return await setServiceActiveCommand(invocation.args, io, {
           logger,
           ...(deps['set-service-active'] ?? deps.setServiceActive),
+        });
+      case 'register-service':
+        return await registerServiceCommand(invocation.args, io, {
+          logger,
+          ...deps['register-service'],
         });
       case 'doctor':
         return await doctorCommand(invocation.args, io, {
