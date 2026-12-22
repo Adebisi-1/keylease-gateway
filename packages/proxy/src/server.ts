@@ -64,6 +64,18 @@ export const DEFAULT_CORS_ALLOWED_METHODS: readonly string[] = [
   'OPTIONS',
 ];
 export const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
+/** Methods the proxy forwards unless `KEYLEASE_ALLOWED_METHODS` says otherwise. */
+export const DEFAULT_ALLOWED_METHODS: readonly string[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
+/** Every method token `KEYLEASE_ALLOWED_METHODS` accepts, in `Allow` header order. */
+export const KNOWN_HTTP_METHODS: readonly string[] = [
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'OPTIONS',
+];
 export const CORS_EXPOSED_HEADERS: readonly string[] = [
   'x-request-id',
   'x-keylease-lease-id',
@@ -177,6 +189,13 @@ export interface ProxyOptions {
   fetchImpl?: typeof fetch;
   /** Optional allowlist of headers to forward upstream. */
   allowedHeaders?: ReadonlySet<string> | string[];
+  /**
+   * HTTP methods the proxy accepts. Anything else is answered with
+   * `405 method_not_allowed` and an `Allow` header before the lease is
+   * verified. Defaults to `DEFAULT_ALLOWED_METHODS`. `HEAD` rides along with
+   * `GET`, and `OPTIONS` is always accepted (see `README.md`).
+   */
+  allowedMethods?: readonly string[];
   /** Browser cross-origin response policy. */
   cors?: CorsOptions;
   /** Fastify logger toggle. Defaults to `false`. */
@@ -482,6 +501,22 @@ export function isCorsPreflight(
   return typeof requestedMethod === 'string' && requestedMethod.trim().length > 0;
 }
 
+/**
+ * The set of methods the handler lets through: the configured allowlist, plus
+ * `HEAD` whenever `GET` is allowed (it is the same read) and `OPTIONS`, which
+ * must stay reachable so browser preflights and plain `OPTIONS` keep working.
+ */
+function resolveAcceptedMethods(configured: readonly string[] | undefined): Set<string> {
+  const accepted = new Set(
+    (configured?.length ? configured : DEFAULT_ALLOWED_METHODS).map((method) =>
+      method.toUpperCase(),
+    ),
+  );
+  if (accepted.has('GET')) accepted.add('HEAD');
+  accepted.add('OPTIONS');
+  return accepted;
+}
+
 function normalizeCors(cors: CorsOptions | undefined): ResolvedCorsOptions {
   const allowedOrigins = cors?.allowedOrigins?.length ? cors.allowedOrigins : ['*'];
   const allowCredentials = cors?.allowCredentials === true;
@@ -700,6 +735,7 @@ export const PROXY_PROBLEM_TITLES: Readonly<Record<string, string>> = {
   rate_limited: 'Rate limited',
   concurrent_limit_exceeded: 'Concurrent limit exceeded',
   overloaded: 'Overloaded',
+  method_not_allowed: 'Method not allowed',
   upgrade_required: 'Upgrade required',
   upstream_unavailable: 'Upstream unavailable',
   payload_too_large: 'Payload too large',
@@ -757,6 +793,7 @@ export const PROXY_PROBLEM_TYPES: Record<string, string> = {
   rate_limited: problemTypeUri('rate_limited'),
   concurrent_limit_exceeded: problemTypeUri('concurrent_limit_exceeded'),
   overloaded: problemTypeUri('overloaded'),
+  method_not_allowed: problemTypeUri('method_not_allowed'),
   upgrade_required: problemTypeUri('upgrade_required'),
   upstream_unavailable: problemTypeUri('upstream_unavailable'),
   payload_too_large: problemTypeUri('payload_too_large'),
@@ -778,6 +815,8 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   const { verifier, upstream } = options;
   const fetchImpl: typeof fetch = options.fetchImpl ?? globalThis.fetch;
   const cors = normalizeCors(options.cors);
+  const acceptedMethods = resolveAcceptedMethods(options.allowedMethods);
+  const allowHeader = KNOWN_HTTP_METHODS.filter((method) => acceptedMethods.has(method)).join(', ');
   const forwardHeaders = options.forwardHeaders;
   const forwardTraceHeaders = options.forwardTraceHeaders === true;
   const problemJson =
@@ -966,6 +1005,23 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     if (isCorsPreflight(request)) {
       recordOutcome('preflight');
       return answerPreflight(request, reply, cors);
+    }
+    // Refuse a method outside the allowlist before in-flight accounting,
+    // verification or quota, so it can never spend a lease call.
+    if (!acceptedMethods.has(request.method)) {
+      recordOutcome('method_not_allowed');
+      return reply
+        .code(405)
+        .header('allow', allowHeader)
+        .type(proxyProblemContentType(problemJson))
+        .send(
+          proxyProblemBody(
+            405,
+            'method_not_allowed',
+            `method ${request.method} is not allowed; allowed methods: ${allowHeader}`,
+            problemJson,
+          ),
+        );
     }
     if (maxInFlight > 0 && upstreamSlots >= maxInFlight) {
       recordOutcome('overloaded');
@@ -1419,10 +1475,12 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   }
 
   // Fastify auto-exposes a HEAD route for every GET route; registering HEAD
-  // explicitly as well would duplicate it.
-  const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as const;
+  // explicitly as well would duplicate it. Every other method Fastify knows is
+  // routed to the handler too, so one outside the allowlist gets a 405 with an
+  // `Allow` header instead of a bare 404.
+  const methods = app.supportedMethods.filter((method) => method !== 'HEAD');
   for (const url of ['/', '/*']) {
-    app.route({ method: [...methods], url, handler });
+    app.route({ method: [...methods] as typeof app.supportedMethods, url, handler });
   }
 
   return app;

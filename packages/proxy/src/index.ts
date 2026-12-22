@@ -49,12 +49,14 @@ import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { SorobanClient } from '@keylease/cli/soroban';
 import {
   buildProxyServer,
+  DEFAULT_ALLOWED_METHODS,
   DEFAULT_CORS_ALLOWED_HEADERS,
   DEFAULT_CORS_ALLOWED_METHODS,
   DEFAULT_MAX_CONCURRENT_PER_LEASE,
   DEFAULT_MAX_IN_FLIGHT,
   DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
   drainProxyServer,
+  KNOWN_HTTP_METHODS,
   type ResolvedCorsOptions,
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
@@ -83,6 +85,7 @@ export interface ProxyEnv {
   KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS?: string | undefined;
   KEYLEASE_KEEP_ALIVE_TIMEOUT_MS?: string | undefined;
   KEYLEASE_REQUEST_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_ALLOWED_METHODS?: string | undefined;
   KEYLEASE_CORS_ALLOWED_ORIGINS?: string | undefined;
   KEYLEASE_CORS_ALLOWED_HEADERS?: string | undefined;
   KEYLEASE_CORS_ALLOW_CREDENTIALS?: string | undefined;
@@ -147,6 +150,8 @@ export interface ResolvedConfig {
   /** Upstream response header deadline in milliseconds; 0 disables it. */
   responseHeaderTimeoutMs: number;
   cors: ResolvedCorsOptions;
+  /** Methods the proxy forwards; anything else is a 405. */
+  allowedMethods: string[];
   forwardAuthorization: boolean;
   forwardHeaders: string[];
   trustProxy: boolean | number | string[];
@@ -294,6 +299,23 @@ function parseCorsOrigins(raw: string | undefined): string[] {
   });
 }
 
+/**
+ * Parses `KEYLEASE_ALLOWED_METHODS`: a comma-separated list of HTTP methods,
+ * case-insensitive, normalised to upper case. Unknown tokens are rejected so a
+ * typo cannot silently widen or narrow what the gateway forwards.
+ */
+export function parseAllowedMethods(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === '') return [...DEFAULT_ALLOWED_METHODS];
+  const methods = raw.split(',').map((method) => method.trim().toUpperCase());
+  const bad = methods.find((method) => !KNOWN_HTTP_METHODS.includes(method));
+  if (bad !== undefined) {
+    throw new ProxyConfigError(
+      `KEYLEASE_ALLOWED_METHODS "${raw}" contains ${bad === '' ? 'an empty entry' : `unknown method "${bad}"`}; use a comma-separated list of ${KNOWN_HTTP_METHODS.join(', ')}`,
+    );
+  }
+  return [...new Set(methods)];
+}
+
 function parseCorsHeaders(raw: string | undefined): string[] {
   if (raw === undefined || raw.trim() === '') return [...DEFAULT_CORS_ALLOWED_HEADERS];
 
@@ -426,6 +448,7 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
       'KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS',
     ),
     cors,
+    allowedMethods: parseAllowedMethods(env.KEYLEASE_ALLOWED_METHODS),
     forwardAuthorization: env.KEYLEASE_FORWARD_AUTH === 'true',
     forwardHeaders: parseForwardHeaders(env.KEYLEASE_FORWARD_HEADERS),
     trustProxy: parseTrustProxy(env.KEYLEASE_TRUST_PROXY),
@@ -471,6 +494,7 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     incomingRequestTimeoutMs: config.incomingRequestTimeoutMs,
     requestTimeoutMs: config.requestTimeoutMs,
     cors: config.cors,
+    allowedMethods: config.allowedMethods,
     responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
     forwardAuthorization: config.forwardAuthorization,
     forwardHeaders: config.forwardHeaders,
@@ -605,6 +629,7 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     forwardHeaders: config.forwardHeaders,
     trustProxy: config.trustProxy,
     cors: config.cors,
+    allowedMethods: config.allowedMethods,
     metricsEnabled: config.metricsEnabled,
     keepAliveTimeoutMs: config.keepAliveTimeoutMs,
     incomingRequestTimeoutMs: config.incomingRequestTimeoutMs,

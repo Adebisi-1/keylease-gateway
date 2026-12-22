@@ -39,7 +39,7 @@ function makeVerifier(ready = true): LeaseVerifier {
 }
 
 describe('proxy-generated error golden responses', () => {
-  it.each(cases.filter((scenario) => !['payload_too_large', 'overloaded', 'upstream_unavailable', 'internal_server_error'].includes(scenario.name)))('$name matches its golden response', async (scenario) => {
+  it.each(cases.filter((scenario) => !['method_not_allowed', 'payload_too_large', 'overloaded', 'upstream_unavailable', 'internal_server_error'].includes(scenario.name)))('$name matches its golden response', async (scenario) => {
     const fetchImpl: typeof fetch = async () => {
       if (scenario.name === 'bad_gateway') {
         throw new Error('simulated upstream connection failure');
@@ -86,6 +86,31 @@ describe('proxy-generated error golden responses', () => {
       expect(response.headers).toMatchObject(scenario.headers);
       expect(response.headers['x-request-id']).toBe(REQUEST_ID);
       expect(response.json()).toEqual(scenario.body);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('matches the golden 405 method-not-allowed response', async () => {
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier(),
+      fetchImpl: async () => Response.json({ ok: true }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: 'TRACE',
+        url: '/v1/golden-test',
+        headers: { 'x-request-id': REQUEST_ID, authorization: 'Bearer golden-test-token' },
+      });
+
+      const scenario = cases.find((item) => item.name === 'method_not_allowed');
+      expect(scenario).toBeDefined();
+      expect(response.statusCode).toBe(scenario!.status);
+      expect(response.headers).toMatchObject(scenario!.headers);
+      expect(response.headers['x-request-id']).toBe(REQUEST_ID);
+      expect(response.json()).toEqual(scenario!.body);
     } finally {
       await app.close();
     }
