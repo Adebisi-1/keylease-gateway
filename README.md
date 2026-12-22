@@ -1166,7 +1166,7 @@ guaranteeing `payable + refund == price_paid`.
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `KEYLEASE_UPSTREAM_URL` | yes | – | Protected API base URL (path prefixes are preserved) |
-| `KEYLEASE_CONTRACT_ID` | yes | – | `keylease-core` contract id |
+| `KEYLEASE_CONTRACT_ID` | yes | – | `keylease-core` contract id (a 56-character `C...` address). A malformed value, such as a truncated id or an account `G...` address, stops startup with a `ProxyConfigError` that names the value |
 | `KEYLEASE_NETWORK` | no | `testnet` | `testnet` \| `mainnet` \| `local` |
 | `KEYLEASE_RPC_URL` | no | network default | Soroban RPC endpoint override |
 | `KEYLEASE_GATEWAY_SECRET` | no | – | Seed of the registered gateway; enables on-chain `use_call` commits. Omit to enforce quota locally only |

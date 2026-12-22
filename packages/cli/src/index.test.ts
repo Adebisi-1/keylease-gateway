@@ -626,6 +626,173 @@ describe('parseArgv', () => {
     );
   });
 
+  it('parses register-service with a non-negative price', () => {
+    expect(
+      parseArgv([
+        'register-service',
+        '--service',
+        'weather-api',
+        '--price',
+        '1500',
+        '--secret',
+        SECRET,
+        '--fee',
+        '5000',
+        '--timeout',
+        '90',
+        '--poll-interval',
+        '250',
+        '--json',
+      ]),
+    ).toEqual({
+      command: 'register-service',
+      args: {
+        service: 'weather-api',
+        price: 1_500,
+        secret: SECRET,
+        fee: 5_000,
+        timeout: 90,
+        pollIntervalMs: 250,
+        json: true,
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+      },
+    });
+    expect(
+      parseArgv([
+        'register-service',
+        '--service',
+        'weather-api',
+        '--price',
+        '0',
+        '--secret',
+        SECRET,
+      ]),
+    ).toMatchObject({ command: 'register-service', args: { price: 0 } });
+    expectCliError(
+      () =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'weather-api',
+          '--price=-1',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+    expectCliError(
+      () =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'weather-api',
+          '--price',
+          '1.5',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+    expectCliError(
+      () => parseArgv(['register-service', '--service', 'weather-api', '--secret', SECRET]),
+      'missing_option',
+    );
+    expectCliError(
+      () => parseArgv(['register-service', '--price', '100', '--secret', SECRET]),
+      'missing_option',
+    );
+    expectCliError(
+      () => parseArgv(['register-service', '--service', 'weather-api', '--price', '100']),
+      'missing_option',
+    );
+    expectCliError(
+      () =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'bad service',
+          '--price',
+          '100',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+  });
+
+  it('parses --poll-interval on transaction commands and validates its bounds', () => {
+    const acquire = parseArgv([
+      'acquire',
+      '--service',
+      'weather-api',
+      '--calls',
+      '1',
+      '--duration',
+      '60',
+      '--secret',
+      SECRET,
+      '--poll-interval',
+      '100',
+    ]);
+    expect(acquire).toMatchObject({ command: 'acquire', args: { pollIntervalMs: 100 } });
+    expect(parseArgv(['acquire', '--service', 'weather-api', '--calls', '1', '--duration', '60', '--secret', SECRET]))
+      .not.toHaveProperty('args.pollIntervalMs');
+
+    for (const command of ['settle', 'revoke'] as const) {
+      expect(
+        parseArgv([
+          command,
+          '--lease',
+          '42',
+          '--secret',
+          SECRET,
+          '--poll-interval',
+          '60000',
+        ]),
+      ).toMatchObject({ command, args: { pollIntervalMs: 60_000 } });
+    }
+    expect(
+      parseArgv(['use-call', '--lease', '42', '--count', '1', '--secret', SECRET, '--poll-interval', '500']),
+    ).toMatchObject({ command: 'use-call', args: { pollIntervalMs: 500 } });
+    expect(
+      parseArgv(['release', '--lease', '42', '--secret', SECRET, '--poll-interval', '500']),
+    ).toMatchObject({ command: 'release', args: { pollIntervalMs: 500 } });
+    expect(
+      parseArgv([
+        'set-service-active',
+        '--service',
+        'weather-api',
+        '--active',
+        'true',
+        '--secret',
+        SECRET,
+        '--poll-interval',
+        '500',
+      ]),
+    ).toMatchObject({ command: 'set-service-active', args: { pollIntervalMs: 500 } });
+
+    for (const invalid of ['99', '60001', '0', '-1', 'soon', '1.5']) {
+      expectCliError(
+        () =>
+          parseArgv([
+            'acquire',
+            '--service',
+            'weather-api',
+            '--calls',
+            '1',
+            '--duration',
+            '60',
+            '--secret',
+            SECRET,
+            `--poll-interval=${invalid}`,
+          ]),
+        'invalid_option',
+      );
+    }
+  });
+
   it('parses repeated and comma-separated lifecycle lease ids without duplicates', () => {
     expect(
       parseArgv([
@@ -822,12 +989,15 @@ describe('renderHelp', () => {
       'sessions',
       'services',
       'set-service-active',
+      'register-service',
       'completions',
       '--prune',
       '--remove',
       '--start',
       '--limit',
       '--active',
+      '--price',
+      '--poll-interval',
       '--check-chain',
       '--dry-run',
       '--secret',

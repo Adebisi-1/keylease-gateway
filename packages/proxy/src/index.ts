@@ -40,11 +40,12 @@
  *   KEYLEASE_FORWARD_TRACE_HEADERS "true" to validate/forward W3C traceparent+tracestate (default: false)
  *   KEYLEASE_PROBLEM_JSON      "true" to return RFC 9457 application/problem+json bodies for proxy errors (default: false)
  *   KEYLEASE_METRICS_ENABLED "true" to expose Prometheus metrics on /metrics (default: false)
+ *   KEYLEASE_ADMIN_TOKEN    bearer token for POST /admin/cache/flush; unset disables it
  *   KEYLEASE_SHUTDOWN_TIMEOUT_MS shutdown drain timeout in ms (default: 10000)
  *   PORT / HOST              listen address (default: 8080 / 0.0.0.0)
  */
 import { pathToFileURL } from 'node:url';
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { SorobanClient } from '@keylease/cli/soroban';
 import {
   buildProxyServer,
@@ -60,18 +61,22 @@ import {
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
 import { OnChainQuota, QuotaCapacityWarning, type QuotaSink } from './quota.js';
+import { PROXY_VERSION } from './version.js';
 
 export * from './cache.js';
 export * from './quota.js';
 export * from './rate-limiter.js';
 export * from './server.js';
 export * from './verifier.js';
+export * from './version.js';
 
 export interface ProxyEnv {
   KEYLEASE_UPSTREAM_URL?: string | undefined;
   KEYLEASE_NETWORK?: string | undefined;
   KEYLEASE_RPC_URL?: string | undefined;
   KEYLEASE_CONTRACT_ID?: string | undefined;
+  /** Compatibility alias for `KEYLEASE_CONTRACT_ID`, read by the Soroban client. */
+  KEYLEASE_CONTRACT?: string | undefined;
   KEYLEASE_GATEWAY_SECRET?: string | undefined;
   KEYLEASE_QUOTA_BATCH?: string | undefined;
   KEYLEASE_QUOTA_FLUSH_MS?: string | undefined;
@@ -99,6 +104,7 @@ export interface ProxyEnv {
   KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS?: string | undefined;
   KEYLEASE_FORWARD_TRACE_HEADERS?: string | undefined;
   KEYLEASE_PROBLEM_JSON?: string | undefined;
+  KEYLEASE_ADMIN_TOKEN?: string | undefined;
   PORT?: string | undefined;
   HOST?: string | undefined;
 }
@@ -108,6 +114,27 @@ export class ProxyConfigError extends Error {
     super(message);
     this.name = 'ProxyConfigError';
   }
+}
+
+/**
+ * Rejects a malformed contract id before the proxy starts. Without this, a typo
+ * in a deployment manifest only surfaces on the first lease verification and
+ * looks like a Soroban RPC problem. A missing id is left to the Soroban client,
+ * which already reports it.
+ */
+export function assertValidContractId(
+  env: Pick<ProxyEnv, 'KEYLEASE_CONTRACT_ID' | 'KEYLEASE_CONTRACT'>,
+): void {
+  const name = env.KEYLEASE_CONTRACT_ID !== undefined ? 'KEYLEASE_CONTRACT_ID' : 'KEYLEASE_CONTRACT';
+  const value = env.KEYLEASE_CONTRACT_ID ?? env.KEYLEASE_CONTRACT;
+  if (value === undefined || value === '') return;
+  if (StrKey.isValidContract(value)) return;
+  const hint = StrKey.isValidEd25519PublicKey(value)
+    ? ' (this is an account address; use the contract id printed when keylease-core was deployed)'
+    : '';
+  throw new ProxyConfigError(
+    `${name} "${value}" is not a valid contract id; expected a 56-character Stellar contract address starting with "C"${hint}`,
+  );
 }
 
 export interface ResolvedConfig {
@@ -144,6 +171,8 @@ export interface ResolvedConfig {
   forwardTraceHeaders: boolean;
   /** Return RFC 9457 problem+json bodies for proxy errors. */
   problemJson: boolean;
+  /** Bearer token for the admin cache-flush endpoint; null disables it. */
+  adminToken: string | null;
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -445,6 +474,7 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     circuitBreakerCooldownMs,
     forwardTraceHeaders: env.KEYLEASE_FORWARD_TRACE_HEADERS === 'true',
     problemJson: env.KEYLEASE_PROBLEM_JSON === 'true',
+    adminToken: env.KEYLEASE_ADMIN_TOKEN?.trim() || null,
   };
 }
 
@@ -483,6 +513,7 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,
     problemJson: config.problemJson,
+    adminApiEnabled: config.adminToken !== null,
   };
 }
 
@@ -581,6 +612,7 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
   verifier: LeaseVerifier;
 }> {
   const config = resolveConfig(env);
+  assertValidContractId(env);
   const client = SorobanClient.fromEnv(env);
   const quotaSink = quotaSinkFrom(client, config);
   const verifier = new LeaseVerifier({
@@ -610,13 +642,14 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
     forwardTraceHeaders: config.forwardTraceHeaders,
     problemJson: config.problemJson,
+    adminToken: config.adminToken,
     quotaSink: quotaSink instanceof OnChainQuota ? quotaSink : undefined,
     logger: true,
   });
-  app.log.info({ config: describeConfig(config) }, 'configuration');
+  app.log.info({ version: PROXY_VERSION, config: describeConfig(config) }, 'configuration');
 
   const address = await app.listen({ host: config.host, port: config.port });
-  app.log.info(`listening on ${address}`);
+  app.log.info(`keylease-proxy ${PROXY_VERSION} listening on ${address}`);
 
   const drain = async (timeoutMs = config.shutdownTimeoutMs): Promise<'drained' | 'timed_out'> => {
     const outcome = await drainProxyServer(app, timeoutMs);

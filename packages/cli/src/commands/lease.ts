@@ -38,6 +38,8 @@ export interface NetworkArgs {
 export interface TransactionArgs extends NetworkArgs {
   fee?: number | undefined;
   timeout?: number | undefined;
+  /** Transaction confirmation polling interval in milliseconds. */
+  pollIntervalMs?: number | undefined;
 }
 
 export const DEFAULT_LIST_SERVICES_PAGE_SIZE = 50;
@@ -515,7 +517,12 @@ function defaultCreateClient(args: AcquireArgs, logger?: Logger): AcquireClient 
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
     KEYLEASE_CONTRACT_ID: args.contract,
-  }, undefined, { fee: args.fee, timeout: args.timeout, logger });
+  }, undefined, {
+    fee: args.fee,
+    timeout: args.timeout,
+    txPollIntervalMs: args.pollIntervalMs,
+    logger,
+  });
 }
 
 /**
