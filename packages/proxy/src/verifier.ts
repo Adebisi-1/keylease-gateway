@@ -283,7 +283,7 @@ export class LeaseVerifier {
           401,
           expired ? 'token_expired' : 'invalid_token',
           error.code === 'token_not_yet_valid'
-            ? 'session token issued-at is in the future beyond allowed clock skew'
+            ? 'session token is not valid yet: issued-at is in the future beyond allowed clock skew'
             : error.message,
           extractSafeTokenIdentifiers(token),
         );

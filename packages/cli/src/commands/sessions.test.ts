@@ -12,7 +12,7 @@ import {
   sessionsCommand,
   type SessionExportEnvelope,
 } from './sessions.js';
-import { parseArgv, run, type CliIo } from '../index.js';
+import { CliError, parseArgv, run, type CliIo } from '../index.js';
 
 const NOW = 1_700_000_000;
 

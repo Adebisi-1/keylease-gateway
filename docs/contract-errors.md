@@ -80,12 +80,9 @@ own CLI error code are listed under [Mapped by the CLI](#mapped-by-the-cli).
 | 17 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 | 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 | 19 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
+| 20 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
 
-| 17 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
-| 18 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
-| 19 | An unknown contract error occurred | Check the detailed error information below. If the problem persists, contact support. |
-
-`mapContractError` has no entry for codes 15–19 yet, so the CLI prints its
+`mapContractError` has no entry for codes 15–20 yet, so the CLI prints its
 generic message for them. Use the codes table above for these variants.
 
 ## Checked locally or reported by the contract
