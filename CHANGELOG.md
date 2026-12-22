@@ -31,6 +31,10 @@ packages and workspace remain at `0.1.0`.
   in-flight requests per lease id, returning `429 concurrent_limit_exceeded`
   with `Retry-After: 1` without charging quota (#208).
 
+- `SIGHUP` now reloads the proxy's `KEYLEASE_CORS_*` settings into the running
+  server for the next request, without dropping in-flight requests; invalid
+  values are logged and the previous policy is kept. The listener is detached
+  on `close()` (#204).
 - Exhaustive public-entrypoint assertions for all 19 typed contract errors and
   a CLI/Rust numeric mapping regression; documented minimal triggers and the
   difference between source 0.4.0 and the older public testnet WASM.

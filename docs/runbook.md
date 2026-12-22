@@ -1208,3 +1208,14 @@ Browser `KEYLEASE_CORS_ALLOWED_HEADERS` controls what JavaScript may send;
 `KEYLEASE_FORWARD_HEADERS` controls which headers the upstream receives and is
 a separate trust boundary. See the full
 [proxy configuration table](../README.md#proxy-configuration).
+
+### Reloading CORS without a restart
+
+Send `SIGHUP` to the proxy process and it re-reads `KEYLEASE_CORS_ALLOWED_ORIGINS`,
+`KEYLEASE_CORS_ALLOWED_HEADERS`, `KEYLEASE_CORS_ALLOW_CREDENTIALS` and
+`KEYLEASE_CORS_MAX_AGE_SECONDS`. The new policy applies from the next request;
+in-flight requests finish and the lease cache is kept. Look for
+`SIGHUP: CORS policy reloaded` in the log. If the new values are invalid you get
+`SIGHUP: CORS reload rejected; keeping the previous policy` with the reason, and
+nothing changes. A running process only sees its own environment, so changing a
+variable outside the process has no effect until it is restarted.

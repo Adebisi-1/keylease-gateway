@@ -807,6 +807,23 @@ export const PROBLEM_TYPES = PROXY_PROBLEM_TYPES;
 export const PROBLEM_TYPE_URIS = PROXY_PROBLEM_TYPES;
 export const PROXY_PROBLEM_TYPE_URIS = PROXY_PROBLEM_TYPES;
 
+interface ProxyCorsHolder {
+  setCors?: (next: CorsOptions) => void;
+}
+
+/**
+ * Swaps the CORS policy of a running proxy built by `buildProxyServer`. The
+ * new policy applies from the next request; requests already being handled
+ * are not interrupted. Invalid combinations throw before anything changes.
+ */
+export function setProxyCors(app: FastifyInstance, next: CorsOptions): void {
+  const holder = app as unknown as ProxyCorsHolder;
+  if (typeof holder.setCors !== 'function') {
+    throw new Error('setProxyCors needs a server created by buildProxyServer');
+  }
+  holder.setCors(next);
+}
+
 /**
  * Builds the proxy server. The caller owns the lifecycle (`listen`/`close`),
  * which keeps this function fully testable through `fastify.inject`.
@@ -952,6 +969,9 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     settleInFlight.get(request)?.();
   });
 
+  (app as unknown as ProxyCorsHolder).setCors = (next) => {
+    cors = normalizeCors(next);
+  };
   (app as unknown as { drainInFlight: () => Promise<void> }).drainInFlight = async () => {
     if (inFlightRequests > 0) {
       await new Promise<void>((resolve) => drainWaiters.add(resolve));
