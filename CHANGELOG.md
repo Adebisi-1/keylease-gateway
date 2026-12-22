@@ -18,6 +18,10 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `KEYLEASE_ALLOWED_METHODS` (default `GET,POST,PUT,PATCH,DELETE`) restricts the HTTP
+  methods the proxy forwards. Any other method gets `405 method_not_allowed` with
+  an `Allow` header before the token is verified, so it never spends a lease call;
+  `HEAD` follows `GET` and `OPTIONS` stays accepted (#202).
 - `LeaseVerifier.stats()` now exposes a copy of `denialsByReason`, counting
   every denial keyed by `FailureReason` (#207).
 - Denial logs from `@keylease/proxy` now emit at `warn` level and include the

@@ -13,6 +13,18 @@
     }
   },
   {
+    "name": "method_not_allowed",
+    "status": 405,
+    "body": {
+      "error": "method_not_allowed",
+      "message": "method TRACE is not allowed; allowed methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "allow": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+    }
+  },
+  {
     "name": "bad_gateway",
     "status": 502,
     "body": {
