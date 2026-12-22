@@ -45,7 +45,7 @@
  *   PORT / HOST              listen address (default: 8080 / 0.0.0.0)
  */
 import { pathToFileURL } from 'node:url';
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { SorobanClient } from '@keylease/cli/soroban';
 import {
   buildProxyServer,
@@ -73,6 +73,8 @@ export interface ProxyEnv {
   KEYLEASE_NETWORK?: string | undefined;
   KEYLEASE_RPC_URL?: string | undefined;
   KEYLEASE_CONTRACT_ID?: string | undefined;
+  /** Compatibility alias for `KEYLEASE_CONTRACT_ID`, read by the Soroban client. */
+  KEYLEASE_CONTRACT?: string | undefined;
   KEYLEASE_GATEWAY_SECRET?: string | undefined;
   KEYLEASE_QUOTA_BATCH?: string | undefined;
   KEYLEASE_QUOTA_FLUSH_MS?: string | undefined;
@@ -109,6 +111,27 @@ export class ProxyConfigError extends Error {
     super(message);
     this.name = 'ProxyConfigError';
   }
+}
+
+/**
+ * Rejects a malformed contract id before the proxy starts. Without this, a typo
+ * in a deployment manifest only surfaces on the first lease verification and
+ * looks like a Soroban RPC problem. A missing id is left to the Soroban client,
+ * which already reports it.
+ */
+export function assertValidContractId(
+  env: Pick<ProxyEnv, 'KEYLEASE_CONTRACT_ID' | 'KEYLEASE_CONTRACT'>,
+): void {
+  const name = env.KEYLEASE_CONTRACT_ID !== undefined ? 'KEYLEASE_CONTRACT_ID' : 'KEYLEASE_CONTRACT';
+  const value = env.KEYLEASE_CONTRACT_ID ?? env.KEYLEASE_CONTRACT;
+  if (value === undefined || value === '') return;
+  if (StrKey.isValidContract(value)) return;
+  const hint = StrKey.isValidEd25519PublicKey(value)
+    ? ' (this is an account address; use the contract id printed when keylease-core was deployed)'
+    : '';
+  throw new ProxyConfigError(
+    `${name} "${value}" is not a valid contract id; expected a 56-character Stellar contract address starting with "C"${hint}`,
+  );
 }
 
 export interface ResolvedConfig {
@@ -565,6 +588,7 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
   verifier: LeaseVerifier;
 }> {
   const config = resolveConfig(env);
+  assertValidContractId(env);
   const client = SorobanClient.fromEnv(env);
   const quotaSink = quotaSinkFrom(client, config);
   const verifier = new LeaseVerifier({
