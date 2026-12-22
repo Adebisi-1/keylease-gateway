@@ -394,7 +394,6 @@ export function buildUpstreamHeaders(
     ) {
       out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
     }
-    out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
   }
   return out;
 }

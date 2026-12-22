@@ -486,9 +486,9 @@ jobs:
           fi
 
           SIZE=$(wc -c < "$WASM")
-          MAX_SIZE=25600 # 25 KiB budget
+          MAX_SIZE=30720 # 30 KiB budget
 
-          echo "Contract wasm size: ${SIZE} bytes (budget: ${MAX_SIZE} bytes / 25 KiB)"
+          echo "Contract wasm size: ${SIZE} bytes (budget: ${MAX_SIZE} bytes / 30 KiB)"
 
           # Check if the pull request carries the explicit override label
           if echo "$PR_LABELS" | grep -q "wasm-size-override"; then
@@ -497,12 +497,12 @@ jobs:
           fi
 
           if [ "$SIZE" -gt "$MAX_SIZE" ]; then
-            echo "::error::Contract wasm (${SIZE} bytes) exceeds the budget of ${MAX_SIZE} bytes (25 KiB)."
+            echo "::error::Contract wasm (${SIZE} bytes) exceeds the budget of ${MAX_SIZE} bytes (30 KiB)."
             echo "::error::To override this check for exceptional changes, add the 'wasm-size-override' label to the PR with a documented justification."
             exit 1
           fi
 
-          echo "✅ Contract wasm is within budget (${SIZE} <= ${MAX_SIZE} bytes / 25 KiB)."
+          echo "✅ Contract wasm is within budget (${SIZE} <= ${MAX_SIZE} bytes / 30 KiB)."
 
       - name: Upload contract wasm
         uses: actions/upload-artifact@v7

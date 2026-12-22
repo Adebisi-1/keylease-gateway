@@ -112,7 +112,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'env',
     summary: 'Write session keys into a local .env file',
-    flags: ['--service', '--file', '--unset', '--json', '--quiet', '--help'],
+    flags: ['--service', '--file', '--export', '--unset', '--json', '--quiet', '--help'],
   },
   {
     name: 'status',
