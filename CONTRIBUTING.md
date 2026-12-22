@@ -376,6 +376,31 @@ CI tests the full TypeScript test suite across all supported LTS and current Nod
 
 All pull requests must pass across the full matrix. Caching for `pnpm` dependencies is segregated per Node version.
 
+## CI checks for merge queues
+
+The CI workflow runs on `pull_request`, `merge_group`, `push`, and manual
+dispatch. Repository maintainers should require the following status check
+names for the default branch:
+
+- `pnpm lockfile policy`
+- `lint · typecheck · test (Node 20)`
+- `lint · typecheck · test (Node 22)`
+- `lint · typecheck · test (Node 24)`
+- `proxy · benchmarks · trend`
+- `PR title · conventional commits`
+- `contract · test · wasm`
+- `workflows · actionlint`
+- `license metadata`
+
+When GitHub checks merge queue entries, the merge queue tests the workflow
+reported for the queued merge commit. The workflow has no path filters, so CI
+is not skipped when a queue-only or merge-group event is evaluated.
+
+The contract job builds rustdoc with `RUSTDOCFLAGS="-D warnings"` and
+`cargo doc --no-deps`. Fix rustdoc warnings (including broken intra-doc links)
+in [the contract source](./contracts/keylease-core/src/lib.rs) before merging;
+private items are not documented explicitly unless this policy changes.
+
 ## Dependency refresh pull requests
 
 The **Dependency refresh** workflow (`.github/workflows/dependency-refresh.yml`) runs `pnpm update -r` on the first day of each month. It only updates packages inside the semver ranges already declared in `package.json` files. If `pnpm-lock.yaml` changes, it opens or updates a pull request titled `chore(deps): refresh pnpm dependencies`, with a table of the changed packages. If nothing changes, no pull request is created. Maintainers can also run it from the Actions tab with **Run workflow**.
