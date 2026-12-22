@@ -34,6 +34,8 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--start': 'zero-based offset of the first service in the page',
   '--limit': 'maximum number of services in the page (1-50)',
   '--active': 'activate or pause a service (true or false)',
+  '--price': 'price per call in token smallest units',
+  '--poll-interval': 'transaction confirmation polling interval in milliseconds',
   '--unset': 'remove KeyLease session keys from the env file',
   '--export': 'write export KEY=value assignments',
   '--yes': 'skip the confirmation prompt',
@@ -68,6 +70,8 @@ export const VALUE_FLAGS: readonly string[] = [
   '--active',
   '--fee',
   '--timeout',
+  '--poll-interval',
+  '--price',
 ];
 
 export interface CompletionCommand {
@@ -97,6 +101,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
       '--index-timeout',
       '--fee',
       '--timeout',
+      '--poll-interval',
       '--network',
       '--rpc',
       '--contract',
@@ -127,17 +132,17 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
-    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'revoke',
     summary: 'End a lease early and refund its unused calls',
-    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'use-call',
     summary: 'Commit served calls on chain as the registered gateway',
-    flags: ['--lease', '--count', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--count', '--secret', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'whoami',
@@ -147,7 +152,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'release',
     summary: 'Release an expired lease to claim the consumer refund',
-    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'config',
@@ -177,7 +182,12 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'set-service-active',
     summary: 'Pause or resume a service as its provider',
-    flags: ['--service', '--active', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--service', '--active', '--secret', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'register-service',
+    summary: 'Register a service or update its price as its provider',
+    flags: ['--service', '--price', '--secret', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'doctor',

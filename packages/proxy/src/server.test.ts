@@ -18,6 +18,7 @@ import {
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
 import { resolveConfig, describeConfig, attachSignalHandlers, ProxyConfigError } from './index.js';
+import { PROXY_VERSION } from './version.js';
 
 const consumer = Keypair.random();
 const NOW = Math.floor(Date.now() / 1000);
@@ -996,7 +997,8 @@ describe('proxy routing', () => {
 
       const res = await app.inject({ method: 'GET', url: '/healthz' });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ status: 'ok' });
+      expect(res.json()).toEqual({ status: 'ok', version: PROXY_VERSION });
+      expect(res.headers['content-type']).toContain('application/json');
       expect(calls).toHaveLength(0);
       await app.close();
     });
@@ -1041,6 +1043,106 @@ describe('proxy routing', () => {
       expect(res.headers['retry-after']).toBe('30');
       expect(res.json()).toMatchObject({ error: 'verification_unavailable' });
       expect(calls).toHaveLength(0);
+      await app.close();
+    });
+  });
+
+  describe('POST /admin/cache/flush', () => {
+    const ADMIN_TOKEN = 'test-admin-token';
+
+    function buildAdminApp(verifier: LeaseVerifier, adminToken?: string) {
+      return buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier,
+        ...(adminToken === undefined ? {} : { adminToken }),
+      });
+    }
+
+    it('returns 404 when no admin token is configured', async () => {
+      const verifier = makeVerifier({ getLeaseState: async () => leaseState() });
+      const app = buildAdminApp(verifier);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/admin/cache/flush',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(res.statusCode).toBe(404);
+      await app.close();
+    });
+
+    it('rejects missing or incorrect bearer tokens', async () => {
+      const verifier = makeVerifier({ getLeaseState: async () => leaseState() });
+      const app = buildAdminApp(verifier, ADMIN_TOKEN);
+
+      for (const headers of [{}, { authorization: 'Bearer wrong-token' }, { authorization: ADMIN_TOKEN }]) {
+        const res = await app.inject({ method: 'POST', url: '/admin/cache/flush', headers });
+        expect(res.statusCode).toBe(401);
+        expect(res.headers['www-authenticate']).toBe('Bearer');
+      }
+      await app.close();
+    });
+
+    it('flushes cached lease and denial state for an authorized request', async () => {
+      let providerCalls = 0;
+      const verifier = makeVerifier({
+        getLeaseState: async () => {
+          providerCalls += 1;
+          return leaseState();
+        },
+      });
+      const app = buildAdminApp(verifier, ADMIN_TOKEN);
+
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(1);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/admin/cache/flush',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({
+        status: 'ok',
+        flushed: { cacheEntries: 1, denialEntries: 0, inFlight: 0 },
+      });
+
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(2);
+      await app.close();
+    });
+
+    it('resets in-flight entries and does not let pre-flush fetches repopulate the cache', async () => {
+      let providerCalls = 0;
+      let release!: (lease: LeaseState) => void;
+      const pending = new Promise<LeaseState>((resolve) => {
+        release = resolve;
+      });
+      const verifier = makeVerifier({
+        getLeaseState: async () => {
+          providerCalls += 1;
+          return pending;
+        },
+      });
+      const app = buildAdminApp(verifier, ADMIN_TOKEN);
+
+      const inFlightVerification = verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(1);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/admin/cache/flush',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ status: 'ok', flushed: { inFlight: 1 } });
+
+      release(leaseState());
+      await inFlightVerification;
+
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(2);
       await app.close();
     });
   });

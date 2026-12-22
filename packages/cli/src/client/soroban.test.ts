@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
   LeaseNotFoundError,
+  MAX_POLL_INTERVAL_MS,
+  MIN_POLL_INTERVAL_MS,
   SorobanClient,
   SorobanError,
   mapContractError,
@@ -675,6 +677,150 @@ describe('SorobanClient.setServiceActive', () => {
     await expect(client.setServiceActive(provider, 'weather-api', true)).rejects.toBeInstanceOf(
       ContractCallError,
     );
+  });
+
+  it('submits register_service and returns the transaction hash with service state', async () => {
+    const { client, prepared } = clientWithInvoke(rpc.Api.GetTransactionStatus.SUCCESS, true);
+    const result = await client.registerServiceWithTxHash(provider, 'weather-api', 1_000);
+    expect(result).toEqual({
+      txHash: 'abc123',
+      service: {
+        service: 'weather-api',
+        provider: provider.publicKey(),
+        pricePerCall: 1_000,
+        active: true,
+        leaseCount: 2,
+      },
+    });
+    expect(prepared).toHaveLength(1);
+  });
+
+  it('keeps registerService returning only the service state', async () => {
+    const { client } = clientWithInvoke(rpc.Api.GetTransactionStatus.SUCCESS, true);
+    await expect(client.registerService(provider, 'weather-api', 1_000)).resolves.toMatchObject({
+      service: 'weather-api',
+      pricePerCall: 1_000,
+    });
+  });
+
+  it('rejects non-positive register_service prices before submitting', async () => {
+    const { client, prepared } = clientWithInvoke(rpc.Api.GetTransactionStatus.SUCCESS, true);
+    await expect(
+      client.registerServiceWithTxHash(provider, 'weather-api', 0),
+    ).rejects.toBeInstanceOf(SorobanError);
+    expect(prepared).toHaveLength(0);
+  });
+
+  it('maps a failed register_service transaction to ContractCallError', async () => {
+    const { client } = clientWithInvoke(rpc.Api.GetTransactionStatus.FAILED, true);
+    await expect(
+      client.registerServiceWithTxHash(provider, 'weather-api', 1_000),
+    ).rejects.toBeInstanceOf(ContractCallError);
+  });
+});
+
+describe('SorobanClient transaction polling interval', () => {
+  function serviceValue(): xdr.ScVal {
+    return xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('service'),
+        val: nativeToScVal('weather-api', { type: 'string' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('provider'),
+        val: nativeToScVal(Address.fromString(provider.publicKey()), { type: 'address' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('price_per_call'),
+        val: nativeToScVal(1_000n, { type: 'i128' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('active'),
+        val: nativeToScVal(true, { type: 'bool' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('lease_count'),
+        val: nativeToScVal(2, { type: 'u32' }),
+      }),
+    ]);
+  }
+
+  function pollingServer(): { server: SorobanRpc; polls: () => number } {
+    let polls = 0;
+    const server = {
+      getAccount: async () => new Account(provider.publicKey(), '1'),
+      prepareTransaction: async (tx: unknown) => tx,
+      sendTransaction: async () => ({ status: 'PENDING', hash: 'poll123' }),
+      getTransaction: async () => {
+        polls += 1;
+        return polls === 1
+          ? { status: rpc.Api.GetTransactionStatus.NOT_FOUND }
+          : { status: rpc.Api.GetTransactionStatus.SUCCESS, returnValue: serviceValue() };
+      },
+    } as unknown as SorobanRpc;
+    return { server, polls: () => polls };
+  }
+
+  function clientWithSleep(sleepMs: number[], txPollIntervalMs?: number): SorobanClient {
+    const { server } = pollingServer();
+    return new SorobanClient({
+      server,
+      contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      ...(txPollIntervalMs === undefined ? {} : { txPollIntervalMs }),
+      sleep: async (ms: number) => {
+        sleepMs.push(ms);
+      },
+    });
+  }
+
+  it('preserves the existing 1000 ms default when the option is omitted', async () => {
+    const sleepMs: number[] = [];
+    const client = clientWithSleep(sleepMs);
+    await client.registerServiceWithTxHash(provider, 'weather-api', 1_000);
+    expect(sleepMs).toEqual([1_000]);
+  });
+
+  it('uses the configured polling interval', async () => {
+    const sleepMs: number[] = [];
+    const client = clientWithSleep(sleepMs, 250);
+    await client.registerServiceWithTxHash(provider, 'weather-api', 1_000);
+    expect(sleepMs).toEqual([250]);
+  });
+
+  it('passes txPollIntervalMs through fromEnv', () => {
+    const { server } = pollingServer();
+    const client = SorobanClient.fromEnv(
+      { KEYLEASE_CONTRACT_ID: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4' },
+      () => server,
+      { txPollIntervalMs: 150 },
+    );
+    expect((client as unknown as { txPollIntervalMs: number }).txPollIntervalMs).toBe(150);
+  });
+
+  it('rejects out-of-range polling intervals', () => {
+    for (const txPollIntervalMs of [MIN_POLL_INTERVAL_MS - 1, MAX_POLL_INTERVAL_MS + 1, 1.5, Number.NaN]) {
+      expect(
+        () =>
+          new SorobanClient({
+            server: pollingServer().server,
+            contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+            networkPassphrase: 'Test SDF Network ; September 2015',
+            txPollIntervalMs,
+          }),
+      ).toThrow(SorobanError);
+    }
+    for (const txPollIntervalMs of [MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS]) {
+      expect(
+        () =>
+          new SorobanClient({
+            server: pollingServer().server,
+            contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+            networkPassphrase: 'Test SDF Network ; September 2015',
+            txPollIntervalMs,
+          }),
+      ).not.toThrow();
+    }
   });
 });
 

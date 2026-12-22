@@ -7,8 +7,10 @@ import {
   MAX_QUOTA_BATCH,
   MAX_QUOTA_FLUSH_MS,
   ProxyConfigError,
+  describeConfig,
   resolveConfig,
 } from './index.js';
+import { PROXY_VERSION } from './version.js';
 
 const base = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' } as const;
 
@@ -199,5 +201,29 @@ describe('resolveConfig KEYLEASE_MAX_CONCURRENT_PER_LEASE (#208)', () => {
         resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: bad }),
       ).toThrow(ProxyConfigError);
     }
+  });
+});
+
+describe('resolveConfig KEYLEASE_ADMIN_TOKEN (#209)', () => {
+  it('defaults to null and trims an explicit token', () => {
+    expect(resolveConfig(base).adminToken).toBeNull();
+    expect(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: '   ' }).adminToken).toBeNull();
+    expect(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: ' s3cret ' }).adminToken).toBe('s3cret');
+  });
+
+  it('describes whether the admin API is enabled without exposing the token', () => {
+    const enabled = describeConfig(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: 's3cret' }));
+    expect(enabled.adminApiEnabled).toBe(true);
+    expect(JSON.stringify(enabled)).not.toContain('s3cret');
+
+    const disabled = describeConfig(resolveConfig(base));
+    expect(disabled.adminApiEnabled).toBe(false);
+  });
+});
+
+describe('proxy version (#206)', () => {
+  it('matches package.json', async () => {
+    const pkg = await import('../package.json', { with: { type: 'json' } });
+    expect(PROXY_VERSION).toBe(pkg.default.version);
   });
 });
