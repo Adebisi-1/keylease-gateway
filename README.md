@@ -1178,6 +1178,7 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_MAX_BODY_BYTES` | no | `33554432` (32 MiB) | Maximum allowed request body size in bytes |
 | `KEYLEASE_KEEP_ALIVE_TIMEOUT_MS` | no | `72000` | Inbound socket keep-alive window in milliseconds; short windows resist slowloris-style connection holding. Accepted range: `1`–`3600000` |
 | `KEYLEASE_REQUEST_TIMEOUT_MS` | no | `300000` | Deadline for receiving an entire inbound request, in milliseconds. An expired request is answered with `408 request_timeout` JSON. Accepted range: `1`–`3600000` |
+| `KEYLEASE_ALLOWED_METHODS` | no | `GET,POST,PUT,PATCH,DELETE` | Comma-separated HTTP methods the gateway forwards, case-insensitive (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`). Any other method, such as `TRACE`, is refused with `405 method_not_allowed` and an `Allow` header before the token is checked, so no lease call is consumed. `HEAD` is allowed whenever `GET` is, and `OPTIONS` is always accepted: CORS preflights are answered locally and a plain `OPTIONS` still needs a lease token. An unknown or empty entry stops startup |
 | `KEYLEASE_CORS_ALLOWED_ORIGINS` | no | `*` | Comma-separated origins allowed by CORS, or `*` to allow any origin. A wildcard cannot be combined with credentials |
 | `KEYLEASE_CORS_ALLOWED_HEADERS` | no | `authorization,content-type,x-request-id` | Comma-separated request header names echoed by preflight responses. Use `*` to echo the requested headers on non-credentialed requests |
 | `KEYLEASE_CORS_ALLOW_CREDENTIALS` | no | `false` | `true` to send `Access-Control-Allow-Credentials: true`; requires explicit `KEYLEASE_CORS_ALLOWED_ORIGINS` |
@@ -1218,6 +1219,7 @@ retryability and `Retry-After` rules is in
 | `429 rate_limited` | Per-lease token bucket rate limit exceeded. Includes `Retry-After` header indicating wait seconds until refill; quota is untouched |
 | `503 verification_unavailable` | Soroban RPC could not be reached (fail closed) or `/readyz` has no reachable state. Includes `Retry-After`, rounded up from the configured cache TTL and capped at 30 seconds |
 | `503 upstream_unavailable` | Upstream circuit breaker is open due to consecutive failures. Fails fast with `Retry-After` without consuming lease quota |
+| `405 method_not_allowed` | The method is not in `KEYLEASE_ALLOWED_METHODS`; rejected before verification with an `Allow` header, so no call is consumed |
 | `426 upgrade_required` | `Connection: upgrade` requests (e.g. WebSocket) are not supported; rejected before verification, so no call is consumed. The response carries `Upgrade: HTTP/1.1` |
 | `502 bad_gateway` / `504 gateway_timeout` | Upstream failure (only after the lease passed); `504` is produced when `KEYLEASE_UPSTREAM_TIMEOUT_MS` or `KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS` elapses |
 

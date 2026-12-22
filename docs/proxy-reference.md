@@ -38,6 +38,7 @@ even when it fails.
 | `rate_limited` | 429 | yes | The per-lease token bucket is empty (`KEYLEASE_RATE_LIMIT_PER_MINUTE`); quota is not consumed. |
 | `concurrent_limit_exceeded` | 429 | yes | `KEYLEASE_MAX_CONCURRENT_PER_LEASE` in-flight requests already exist for the lease; quota is not consumed. |
 | `overloaded` | 503 | yes | `KEYLEASE_MAX_INFLIGHT` concurrent proxied requests already exist; the request is shed before verification, so quota is not consumed. |
+| `method_not_allowed` | 405 | no | The HTTP method is not in `KEYLEASE_ALLOWED_METHODS` (default `GET,POST,PUT,PATCH,DELETE`; `HEAD` follows `GET`, `OPTIONS` is always accepted). Rejected before verification with an `Allow` header listing the accepted methods. |
 | `upgrade_required` | 426 | no | The request asks for a protocol upgrade (`Connection: Upgrade`, e.g. WebSocket); rejected before verification. |
 | `upstream_unavailable` | 503 | yes | The upstream circuit breaker is open, or half-open with a probe already in flight; quota is not consumed. |
 | `payload_too_large` | 413 | no | The request body exceeds `KEYLEASE_MAX_BODY_BYTES`. |
@@ -127,6 +128,7 @@ exported:
 - `allowed` — passed verification and reached the upstream
 - `preflight` — answered as a CORS preflight without upstream access
 - `overloaded` — rejected with `503 overloaded` by the in-flight cap
+- `method_not_allowed` — rejected with `405 method_not_allowed` before verification
 - `upgrade_required` — rejected with `426 upgrade_required`
 - `upstream_unavailable` — rejected fast by the open/half-open circuit breaker
 - `bad_gateway` / `gateway_timeout` — upstream fetch failed or timed out
